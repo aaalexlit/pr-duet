@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+*.egg-info/
+.claude_scripts/
+.claude_docs/
+.claude_logs/
+.env
+.superpowers/
+.idea/
+.codex/
+docs/superpowers/
+.claude/worktrees/

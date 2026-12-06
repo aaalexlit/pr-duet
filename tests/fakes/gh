@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Fake gh for pr-duet tests. State lives in $PR_DUET_FAKE_DIR/gh.json; posts go to posted.jsonl, and every call
+that talks to GitHub appends the GH_TOKEN it ran with to gh_tokens.txt (the token pr-duet pinned, or `-`), and every
+call appends its argv and token variables to gh_calls.jsonl."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+fake = Path(os.environ["PR_DUET_FAKE_DIR"])
+state = json.loads((fake / "gh.json").read_text())
+argv = sys.argv[1:]
+joined = " ".join(argv)
+
+tokens = {k: os.environ.get(k) for k in ("GH_TOKEN", "GH_ENTERPRISE_TOKEN")}
+(fake / "gh_calls.jsonl").open("a").write(json.dumps({"argv": argv, **tokens}) + "\n")
+if argv[:1] != ["auth"]:
+    (fake / "gh_tokens.txt").open("a").write((os.environ.get("GH_TOKEN") or "-") + "\n")
+if argv[:2] == ["auth", "token"]:  # the stored token of the named user, or with no --user of the host's active one
+    host = argv[argv.index("--hostname") + 1]
+    user = argv[argv.index("--user") + 1] if "--user" in argv else state["login"]
+    if host not in state.get("hosts", ["github.com"]):
+        print(f"no oauth token found for {host}", file=sys.stderr)
+        sys.exit(1)
+    if user in state.get("no_token", []):
+        print(f"no oauth token found for github.com account {user}", file=sys.stderr)
+        sys.exit(1)
+    print("tok-" + user)
+elif argv[:2] == ["api", "user"]:  # `pr-duet check`: the login of the token pinned, else of the active account
+    if state.get("bad_credentials"):
+        print("HTTP 401: Bad credentials (https://api.github.com/user)", file=sys.stderr)
+        sys.exit(1)
+    print((os.environ.get("GH_TOKEN") or "").removeprefix("tok-") or state["login"])
+elif argv[:2] == ["pr", "view"] and "-q" in argv:
+    print(state.get("head_now") or state["pr"]["headRefOid"])
+elif argv[:2] == ["pr", "view"]:
+    fields = argv[argv.index("--json") + 1].split(",")
+    print(json.dumps({k: v for k, v in state["pr"].items() if k in fields}))
+elif argv[:2] == ["api", "graphql"]:  # review threads: [{"resolved": bool, "ids": [comment ids]}]
+    if state.get("threads_error"):
+        print(state["threads_error"], file=sys.stderr)
+        sys.exit(1)
+    nodes = [{"isResolved": t["resolved"], "comments": {"nodes": [{"fullDatabaseId": str(i)} for i in t["ids"]]}}
+             for t in state.get("threads", [])]
+    print(json.dumps([{"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}}]))
+elif argv[:1] == ["api"] and "--slurp" in argv:  # the PR's existing comments, as one page
+    path = argv[1]
+    if path.endswith("/reviews"):  # a review given as a bare body (the marker check's shape) is by the PR author
+        items = [r if isinstance(r, dict) else {"id": i, "user": {"login": state["pr"]["author"]["login"]}, "body": r}
+                 for i, r in enumerate(state.get("reviews", []), start=1)]
+    elif "/pulls/" in path:
+        items = state.get("review_comments", [])
+    else:
+        items = state.get("issue_comments", [])
+    if state.get("comments_error"):
+        print(state["comments_error"], file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps([items]))
+elif argv[:1] == ["api"] and "--paginate" in argv:
+    print(json.dumps([r if isinstance(r, str) else r.get("body") for r in state.get("reviews", [])]))
+elif argv[:1] == ["api"] and argv[1].endswith("/permission"):
+    login = argv[1].split("/")[-2]
+    permission = state.get("permissions", {}).get(login)
+    if permission is None:
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"permission": permission}))
+elif argv[:3] == ["api", "-X", "POST"]:
+    payload = sys.stdin.read()
+    json.loads(payload)
+    (fake / "posted.jsonl").open("a").write(payload.strip() + "\n")
+    print(json.dumps({"html_url": f"https://github.com/{state['pr']['url'].split('/')[3]}/{state['pr']['url'].split('/')[4]}/pull/{state['pr']['number']}#pullrequestreview-1"}))
+elif argv[:2] == ["repo", "clone"]:
+    subprocess.run(["git", "clone", "-q", os.environ["PR_DUET_FAKE_REMOTE"], argv[3]], check=True)
+else:
+    print(f"fake gh: unsupported: {joined}", file=sys.stderr)
+    sys.exit(1)

@@ -1,0 +1,18 @@
+{
+  "schema": "pr-duet.findings.v1",
+  "head": "abc123abc123abc123abc123abc123abc123abc1",
+  "verdict": "needs-attention",
+  "summary": "The retry loop is broken; one minor doc issue.",
+  "findings": [
+    {"id": "X1", "file": "src/app/retry.py", "line_start": 13, "line_end": 13,
+     "severity": "blocking", "axis": "correctness",
+     "claim": "Backoff is computed but the loop never sleeps.",
+     "evidence": "retry.py:11 computes backoff, retry.py:13 loops without sleep.",
+     "recommendation": "Sleep for backoff seconds between attempts.", "confidence": 0.95, "origin": "introduced"},
+    {"id": "X2", "file": "src/app/config.py", "line_start": 5, "line_end": 5,
+     "severity": "blocking", "axis": "security",
+     "claim": "Default token is hard-coded.",
+     "evidence": "config.py:5 TOKEN = \"abc\"",
+     "recommendation": "Read the token from the environment.", "confidence": 0.8, "origin": "introduced"}
+  ]
+}

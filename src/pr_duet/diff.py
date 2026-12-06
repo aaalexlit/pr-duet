@@ -1,0 +1,126 @@
+"""New-side line map of a unified diff, and anchoring of findings onto it (docs/github.md, Diff line anchoring)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+@dataclass
+class DiffMap:
+    files: dict[str, set[int]] = field(default_factory=dict)
+    added: dict[str, set[int]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Anchor:
+    path: str
+    line: int
+    start_line: int | None
+    note: str
+
+
+def _strip_prefix(path: str) -> str:
+    return path[2:] if path.startswith(("a/", "b/")) else path
+
+
+_C_ESCAPE = re.compile(rb"\\(?:([0-7]{1,3})|(.))", re.DOTALL)
+_C_ESCAPES = {
+    b"a": b"\a",
+    b"b": b"\b",
+    b"f": b"\f",
+    b"n": b"\n",
+    b"r": b"\r",
+    b"t": b"\t",
+    b"v": b"\v",
+    b"\\": b"\\",
+    b'"': b'"',
+}
+
+
+def _unquote(path: str) -> str:
+    """A header path git wrote as a C string: a path with a double quote, backslash or control character (and,
+    unless core.quotePath is off, any non-ASCII byte) comes wrapped in double quotes, with \\t-style escapes and
+    \\NNN octal bytes. The bytes decode as UTF-8, like the rest of the patch."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+    raw = path[1:-1].encode("utf-8", "surrogateescape")
+
+    def one(m: re.Match[bytes]) -> bytes:
+        if m.group(1):
+            return bytes([int(m.group(1), 8) & 0xFF])
+        return _C_ESCAPES.get(m.group(2), b"\\" + m.group(2))
+
+    return _C_ESCAPE.sub(one, raw).decode("utf-8", "replace")
+
+
+def parse_new_side(patch: str) -> DiffMap:
+    dm = DiffMap()
+    current: str | None = None
+    new_line = 0
+    in_hunk = False
+    # git and GitHub count lines by "\n" only; str.splitlines would also break on \x0c, \x0b, \x1c-\x1e, \x85
+    # and   inside a source line and shift every later line number. A bare \r stays inside its line.
+    lines = patch.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for raw in lines:
+        if raw.startswith("diff --git "):
+            current, in_hunk = None, False
+            continue
+        if raw.startswith("rename to "):
+            current = _unquote(raw[len("rename to ") :].strip())
+            dm.files.setdefault(current, set())
+            dm.added.setdefault(current, set())
+            continue
+        # Inside a hunk a line starting with "+++ " is an added source line (`++ i;`), not the next file header:
+        # every file header is preceded by `diff --git`, which ends the hunk.
+        if raw.startswith("+++ ") and not in_hunk:
+            target = (
+                raw[4:].split("\t")[0].strip()
+            )  # a real tab (git adds one after a name with spaces) is escaped inside quotes
+            if target == "/dev/null":
+                current = None
+            else:
+                current = _strip_prefix(_unquote(target))
+                dm.files.setdefault(current, set())
+                dm.added.setdefault(current, set())
+            in_hunk = False
+            continue
+        if raw.startswith("Binary files "):
+            current = None
+            continue
+        m = _HUNK.match(raw)
+        if m:
+            new_line = int(m.group(1))
+            in_hunk = current is not None
+            continue
+        if not in_hunk or current is None:
+            continue
+        if raw.startswith("\\"):
+            continue
+        if raw.startswith("+"):
+            dm.files[current].add(new_line)
+            dm.added[current].add(new_line)
+            new_line += 1
+        elif raw.startswith("-"):
+            pass
+        else:  # context line (starts with a space, or is empty on a trailing blank)
+            dm.files[current].add(new_line)
+            new_line += 1
+    return dm
+
+
+def anchor(dm: DiffMap, file: str, line_start: int, line_end: int) -> Anchor | None:
+    lines = dm.files.get(file)
+    if not lines:
+        return None
+    wanted = range(line_start, line_end + 1)
+    if all(n in lines for n in wanted):
+        return Anchor(file, line_end, line_start if line_end > line_start else None, "")
+    candidates = dm.added.get(file) or lines
+    nearest = min(sorted(candidates), key=lambda n: abs(n - line_start))
+    note = f"reported at lines {line_start}-{line_end}, outside the diff; anchored to the nearest changed line"
+    return Anchor(file, nearest, None, note)

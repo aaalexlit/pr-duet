@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"thr-codex-1"}
+{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"git diff --stat","status":"completed"}}
+{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"cat .pr-duet/diff.patch","status":"completed"}}
+{"type":"item.completed","item":{"id":"i3","type":"agent_message","text":"Here is my review:\n```json\n{\"schema\":\"pr-duet.findings.v1\",\"head\":\"h\",\"verdict\":\"approve\",\"summary\":\"Fine.\",\"findings\":[]}\n```"}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}

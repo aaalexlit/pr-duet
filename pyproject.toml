@@ -1,0 +1,62 @@
+[project]
+name = "pr-duet"
+version = "0.1.0"
+description = "Claude Code and Codex cross-review a pull request until they agree, then post one review"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Alex Litvinov" }]
+keywords = ["code-review", "pull-request", "github", "claude", "codex", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/aaalexlit/pr-duet"
+Issues = "https://github.com/aaalexlit/pr-duet/issues"
+
+[project.scripts]
+pr-duet = "pr_duet.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pr_duet"]
+
+[tool.hatch.build.targets.sdist]
+# Named, so hatch never walks the root `skills` symlink: following it, hatch marks src/pr_duet/skills as seen
+# and leaves the real directory out of the sdist, and so out of a wheel built from it.
+only-include = ["src", "tests", "docs", "README.md", "LICENSE", "pyproject.toml"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.17.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["E731"]

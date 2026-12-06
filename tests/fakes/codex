@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Fake codex exec. Call N reads $PR_DUET_FAKE_DIR/codex/callN.json: {doc|text, commands?, write_file?, exit?, stderr?}."""
+import json
+import os
+import sys
+from pathlib import Path
+
+fake = Path(os.environ["PR_DUET_FAKE_DIR"])
+if sys.argv[1:3] in (["mcp", "list"], ["mcp", "get"]):  # every run asks which MCP servers to disable
+    if (fake / "codex" / "mcp_list_fails").exists():
+        print("mcp list failed", file=sys.stderr)
+        sys.exit(1)
+    # like codex 0.166: tableau and computer-use (and linear, when codex/mcp_linear exists) come from config.toml,
+    # playwright and code-review from plugins, an override on a name config.toml lacks leaves a table with no
+    # transport, and only `get` reports enabled_tools
+    config = {"tableau": True, "computer-use": False}
+    if (fake / "codex" / "mcp_linear").exists():
+        config["linear"] = True
+    servers = {n: {"name": n, "enabled": e, "enabled_tools": None} for n, e in config.items()}
+    overrides = [a for i, a in enumerate(sys.argv) if sys.argv[i - 1] == "-c"]
+    if "features.plugins=false" not in overrides or (fake / "codex" / "plugins_flag_ignored").exists():
+        servers.update({n: {"name": n, "enabled": e, "enabled_tools": None}
+                        for n, e in {"playwright": True, "code-review": False}.items()})
+    for o in overrides:
+        if o.startswith("mcp_servers."):
+            name = o.split(".")[1]
+            if name not in config:
+                print(f"Error: failed to load bootstrap configuration\n\nCaused by:\n    invalid transport\n"
+                      f"    in `mcp_servers.{name}`", file=sys.stderr)
+                sys.exit(1)
+            if o.endswith(".enabled=false"):
+                servers[name]["enabled"] = False
+            elif ".enabled_tools=" in o:
+                servers[name]["enabled_tools"] = json.loads(o.split("=", 1)[1])
+    if sys.argv[2] == "get":
+        print(json.dumps(servers[sys.argv[3]]))
+    else:
+        print(json.dumps([{"name": s["name"], "enabled": s["enabled"]} for s in servers.values()]))
+    sys.exit(0)
+counter = fake / "codex.calls"
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+brief = sys.stdin.read()
+(fake / f"codex.brief{n}.md").write_text(brief)
+(fake / f"codex.argv{n}.json").write_text(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "git_dir": os.path.isdir(".git")}))
+spec = json.loads((fake / "codex" / f"call{n}.json").read_text())
+if spec.get("write_file"):
+    Path(spec["write_file"]).write_text("oops")
+if spec.get("exit"):
+    print(spec.get("stderr", "fake failure"), file=sys.stderr)
+    sys.exit(spec["exit"])
+argv = sys.argv[1:]
+thread = argv[argv.index("resume") + 1] if "resume" in argv else "codex-thr"
+print(json.dumps({"type": "thread.started", "thread_id": thread}))
+for i, cmd in enumerate(spec.get("commands", [])):
+    print(json.dumps({"type": "item.completed", "item": {"id": f"i{i}", "type": "command_execution", "command": cmd, "status": "completed"}}))
+if "doc" in spec:
+    Path(argv[argv.index("-o") + 1]).write_text(json.dumps(spec["doc"]))
+    text = json.dumps(spec["doc"])
+else:
+    text = spec.get("text", "")
+print(json.dumps({"type": "item.completed", "item": {"id": "msg", "type": "agent_message", "text": text}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))

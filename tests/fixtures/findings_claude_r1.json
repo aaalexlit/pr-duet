@@ -1,0 +1,23 @@
+{
+  "schema": "pr-duet.findings.v1",
+  "head": "abc123abc123abc123abc123abc123abc123abc1",
+  "verdict": "needs-attention",
+  "summary": "One real defect in the retry loop; the rest is fine.",
+  "findings": [
+    {"id": "C1", "file": "src/app/retry.py", "line_start": 12, "line_end": 14,
+     "severity": "blocking", "axis": "correctness",
+     "claim": "Retry loop never sleeps between attempts.",
+     "evidence": "retry.py:13 calls attempt() in a bare for loop; backoff is computed on line 11 and never used.",
+     "recommendation": "Call time.sleep(backoff) after a failed attempt.", "confidence": 0.9, "origin": "introduced"},
+    {"id": "C2", "file": "src/app/retry.py", "line_start": 30, "line_end": 30,
+     "severity": "non-blocking", "axis": "tests",
+     "claim": "No test covers the exhausted-retries branch.",
+     "evidence": "tests/test_retry.py has no case where every attempt raises.",
+     "recommendation": "Add a test asserting RetryError after max_attempts.", "confidence": 0.7, "origin": "introduced"},
+    {"id": "C3", "file": "src/app/retry.py", "line_start": 40, "line_end": 40,
+     "severity": "non-blocking", "axis": "docs",
+     "claim": "Docstring says attempts default to 5 but the default is 3.",
+     "evidence": "line 40 docstring vs line 9 default.",
+     "recommendation": "Fix the docstring.", "confidence": 0.4, "origin": "introduced"}
+  ]
+}

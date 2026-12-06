@@ -1,0 +1,264 @@
+"""Finding lifecycle (docs/review-protocol.md, Finding lifecycle): the orchestrator's deterministic state machine."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+from pr_duet.protocol import ORIGINS, OTHER, PREFIX, SEVERITIES, CrossDoc, Finding, Response, Verdict
+
+TERMINAL = ("agreed", "merged", "withdrawn", "disputed")
+LEVEL_ORDER = {"P0": 0, "P1": 1, "P2": 2}
+
+
+@dataclass
+class FindingState:
+    finding: Finding
+    side: str
+    round_found: int
+    original_severity: str
+    original_origin: str = "introduced"
+    status: str = "open"  # open | pending | agreed | merged | withdrawn | disputed
+    awaiting: str = "verdict"  # verdict | response | none
+    last_verdict: Verdict | None = None
+    last_verdict_round: int = 0
+    last_response: Response | None = None
+    last_response_round: int = 0
+    agreed_round: int = 0
+    agreed_by: str = ""
+    found_by_both: bool = False
+    merged_into: str = ""
+
+    @property
+    def judge(self) -> str:
+        return OTHER[self.side]
+
+    @property
+    def level(self) -> str:
+        if self.finding.severity == "blocking":
+            return "P0" if self.finding.axis == "security" else "P1"
+        return "P2"
+
+    @property
+    def pre_existing(self) -> bool:
+        return self.finding.origin == "pre-existing"
+
+
+@dataclass
+class CrossInput:
+    to_judge: list[FindingState] = field(default_factory=list)
+    to_answer: list[FindingState] = field(default_factory=list)
+
+    def empty(self) -> bool:
+        return not self.to_judge and not self.to_answer
+
+
+class ReviewState:
+    def __init__(self, max_rounds: int, min_confidence: float) -> None:
+        self.max_rounds = max_rounds
+        self.min_confidence = min_confidence
+        self.findings: dict[str, FindingState] = {}
+        self.round = 0
+        self.next_index = {"claude": 1, "codex": 1}
+        self.dropped: list[dict] = []
+        self.log: list[str] = []
+
+    # ---- adding findings -------------------------------------------------
+    def add_findings(self, side: str, findings: list[Finding], round_no: int) -> list[FindingState]:
+        added: list[FindingState] = []
+        for f in findings:
+            if f.confidence < self.min_confidence:
+                self.dropped.append({"side": side, "round": round_no, "id": f.id, "confidence": f.confidence})
+                self.log.append(
+                    f"round {round_no}: {side} {f.id} dropped, confidence {f.confidence} < {self.min_confidence}"
+                )
+                continue
+            # Keep the id the model chose: it is the name the model's later duplicate_of verdicts use.
+            # Only a collision with an existing finding renumbers, to the next free index.
+            new_id = f.id
+            if new_id in self.findings:
+                n = self.next_index[side]
+                while f"{PREFIX[side]}{n}" in self.findings:
+                    n += 1
+                new_id = f"{PREFIX[side]}{n}"
+                self.log.append(f"round {round_no}: {side} finding {f.id} renumbered to {new_id}")
+                f.id = new_id
+            self.next_index[side] = max(self.next_index[side], int(new_id[len(PREFIX[side]) :]) + 1)
+            fs = FindingState(
+                finding=f, side=side, round_found=round_no, original_severity=f.severity, original_origin=f.origin
+            )
+            self.findings[new_id] = fs
+            added.append(fs)
+        return added
+
+    # ---- round inputs ----------------------------------------------------
+    def inputs_for(self, side: str) -> CrossInput:
+        to_judge = [
+            fs for fs in self.findings.values() if fs.side != side and fs.status == "open" and fs.awaiting == "verdict"
+        ]
+        to_answer = [
+            fs
+            for fs in self.findings.values()
+            if fs.side == side and fs.status == "pending" and fs.awaiting == "response"
+        ]
+        return CrossInput(to_judge, to_answer)
+
+    # ---- applying a cross document ---------------------------------------
+    def apply_cross(self, side: str, doc: CrossDoc, round_no: int) -> None:
+        # A side first answers the verdicts on its own findings, then judges the other side's.
+        for r in doc.responses:
+            self._apply_response(side, r, round_no)
+        for v in doc.verdicts:
+            self._apply_verdict(side, v, round_no)
+        if doc.new_findings:
+            if round_no == 2:
+                self.add_findings(side, doc.new_findings, round_no)
+            else:
+                ids = ", ".join(f.id for f in doc.new_findings)
+                self.log.append(f"round {round_no}: {side} new_findings dropped (allowed in round 2 only): {ids}")
+
+    def _apply_verdict(self, side: str, v: Verdict, round_no: int) -> None:
+        fs = self.findings[v.id]
+        kind, severity, origin = v.verdict, v.severity, v.origin
+        held = fs.last_response is not None and fs.last_response.response == "hold"
+        if kind == "refute" and not v.evidence.strip():
+            self.log.append(f"round {round_no}: {side} refuted {v.id} without evidence, recorded as downgrade")
+            kind, severity, origin = "downgrade", "non-blocking", None
+        if kind == "downgrade" and origin is not None and ORIGINS.index(origin) < ORIGINS.index(fs.finding.origin):
+            # Same rule as severity below: calling a pre-existing finding introduced, if the owner accepted it,
+            # would let it suggest request-changes although neither side reported it as this PR's defect.
+            self.log.append(f"round {round_no}: {side} reclassified pre-existing {v.id} as introduced, ignored")
+            origin = None
+        if kind == "downgrade" and origin == fs.finding.origin:
+            origin = None
+        if kind == "downgrade" and SEVERITIES.index(severity) < SEVERITIES.index(fs.finding.severity):
+            # A downgrade proposes a lower severity. One that raises it, if the owner accepted it, would make a
+            # finding blocking (and suggest request-changes) that neither side reported as blocking.
+            if origin is None:
+                self.log.append(f"round {round_no}: {side} downgraded {v.id} to a higher severity, recorded as confirm")
+                kind, severity = "confirm", None
+            else:
+                self.log.append(f"round {round_no}: {side} downgraded {v.id} to a higher severity, kept its severity")
+                severity = fs.finding.severity
+        if kind == "downgrade" and severity == fs.finding.severity and origin is None:
+            self.log.append(f"round {round_no}: {side} downgraded {v.id} to its current severity, recorded as confirm")
+            kind, severity = "confirm", None
+        if kind == "duplicate_of" and held:
+            self.log.append(f"round {round_no}: {side} marked held finding {v.id} duplicate_of, recorded as confirm")
+            kind = "confirm"
+        if kind == "duplicate_of" and v.duplicate_of not in self.findings:
+            # parse_cross rejects unknown ids when given own_ids; this is the defensive fallback.
+            self.log.append(
+                f"round {round_no}: {side} marked {v.id} duplicate_of unknown id {v.duplicate_of}, recorded as confirm"
+            )
+            kind = "confirm"
+        duplicate_of, found_by_both = v.duplicate_of, False
+        if kind == "duplicate_of":
+            # Follow merges to the surviving finding. When the chain leads back to this finding, both sides
+            # reported the same defect and each called the other's the duplicate: one agreed finding stays.
+            root = self._merge_root(duplicate_of)
+            if root == v.id:
+                self.log.append(
+                    f"round {round_no}: {side} marked {v.id} duplicate_of {duplicate_of}, which is merged "
+                    f"into it (reciprocal duplicates); recorded as confirm"
+                )
+                kind, found_by_both = "confirm", True
+            elif root != duplicate_of:
+                self.log.append(
+                    f"round {round_no}: {v.id} duplicate_of {duplicate_of} retargeted to its survivor {root}"
+                )
+                duplicate_of = root
+        v = Verdict(
+            id=v.id,
+            verdict=kind,
+            duplicate_of=duplicate_of if kind == "duplicate_of" else None,
+            severity=severity,
+            reason=v.reason,
+            evidence=v.evidence,
+            origin=origin if kind == "downgrade" else None,
+        )
+        fs.last_verdict, fs.last_verdict_round = v, round_no
+        if kind == "confirm":
+            fs.status, fs.awaiting, fs.agreed_by, fs.agreed_round = "agreed", "none", side, round_no
+            fs.found_by_both = fs.found_by_both or found_by_both
+        elif kind in ("refute", "downgrade"):
+            fs.status, fs.awaiting = "pending", "response"
+        else:  # duplicate_of
+            fs.status, fs.awaiting, fs.merged_into = "merged", "none", v.duplicate_of or ""
+            survivor = self.findings[fs.merged_into]
+            survivor.found_by_both = True
+            if survivor.status in ("withdrawn", "merged", "disputed"):
+                self.log.append(
+                    f"round {round_no}: {v.id} merged into {survivor.finding.id}, which is {survivor.status}"
+                )
+
+    def _merge_root(self, fid: str) -> str:
+        seen: set[str] = set()
+        while fid not in seen:
+            seen.add(fid)
+            fs = self.findings.get(fid)
+            if fs is None or fs.status != "merged" or not fs.merged_into:
+                break
+            fid = fs.merged_into
+        return fid
+
+    def _apply_response(self, side: str, r: Response, round_no: int) -> None:
+        fs = self.findings[r.id]
+        kind = r.response
+        last = fs.last_verdict
+        if kind == "accept_downgrade" and (last is None or last.verdict != "downgrade"):
+            self.log.append(
+                f"round {round_no}: {side} accepted a downgrade on {r.id} that was refuted, recorded as withdraw"
+            )
+            kind = "withdraw"
+        r = Response(id=r.id, response=kind, reason=r.reason, evidence=r.evidence)
+        fs.last_response, fs.last_response_round = r, round_no
+        if kind == "hold":
+            fs.status, fs.awaiting = "open", "verdict"
+        elif kind == "withdraw":
+            fs.status, fs.awaiting = "withdrawn", "none"
+        else:  # accept_downgrade
+            fs.finding.severity = last.severity or fs.finding.severity
+            fs.finding.origin = last.origin or fs.finding.origin
+            fs.status, fs.awaiting = "agreed", "none"
+            fs.agreed_by, fs.agreed_round = fs.judge, round_no
+
+    # ---- rounds ----------------------------------------------------------
+    def end_round(self, round_no: int) -> None:
+        self.round = round_no
+        if round_no >= self.max_rounds:
+            for fs in self.findings.values():
+                if fs.status in ("open", "pending"):
+                    fs.status, fs.awaiting = "disputed", "none"
+                    self.log.append(f"round {round_no}: {fs.finding.id} disputed at the cap")
+
+    def active(self) -> bool:
+        return any(fs.status in ("open", "pending") for fs in self.findings.values())
+
+    def done(self) -> bool:
+        return self.round >= self.max_rounds or not self.active()
+
+    # ---- results ---------------------------------------------------------
+    def posted(self) -> list[FindingState]:
+        out = [fs for fs in self.findings.values() if fs.status in ("agreed", "disputed")]
+        return sorted(
+            out, key=lambda fs: (LEVEL_ORDER[fs.level], fs.finding.file, fs.finding.line_start, fs.finding.id)
+        )
+
+    def counts(self) -> dict[str, int]:
+        c = {s: 0 for s in ("agreed", "disputed", "merged", "withdrawn", "open", "pending")}
+        for fs in self.findings.values():
+            c[fs.status] += 1
+        c["found_claude"] = sum(1 for fs in self.findings.values() if fs.side == "claude")
+        c["found_codex"] = sum(1 for fs in self.findings.values() if fs.side == "codex")
+        c["found_by_both"] = sum(1 for fs in self.findings.values() if fs.found_by_both)
+        return c
+
+    def to_dict(self) -> dict:
+        return {
+            "round": self.round,
+            "max_rounds": self.max_rounds,
+            "min_confidence": self.min_confidence,
+            "findings": {fid: asdict(fs) for fid, fs in self.findings.items()},
+            "dropped": list(self.dropped),
+            "log": list(self.log),
+        }

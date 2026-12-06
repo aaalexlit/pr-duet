@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Fake claude -p. Call N reads $PR_DUET_FAKE_DIR/claude/callN.json: {doc|text, commands?, write_file?, exit?, stderr?}."""
+import json
+import os
+import sys
+from pathlib import Path
+
+fake = Path(os.environ["PR_DUET_FAKE_DIR"])
+counter = fake / "claude.calls"
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+brief = sys.stdin.read()
+(fake / f"claude.brief{n}.md").write_text(brief)
+(fake / f"claude.argv{n}.json").write_text(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "git_dir": os.path.isdir(".git")}))
+spec = json.loads((fake / "claude" / f"call{n}.json").read_text())
+if spec.get("write_file"):
+    Path(spec["write_file"]).write_text("oops")
+if spec.get("exit"):
+    print(spec.get("stderr", "fake failure"), file=sys.stderr)
+    sys.exit(spec["exit"])
+argv = sys.argv[1:]
+session = argv[argv.index("--resume") + 1] if "--resume" in argv else "claude-sess"
+print(json.dumps({"type": "system", "subtype": "init", "session_id": session}))
+for cmd in spec.get("commands", []):
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}}))
+result = {"type": "result", "subtype": "success", "is_error": False, "session_id": session}
+if "doc" in spec:
+    result["structured_output"] = spec["doc"]
+    result["result"] = json.dumps(spec["doc"])
+else:
+    result["result"] = spec.get("text", "")
+print(json.dumps(result))

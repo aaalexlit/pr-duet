@@ -1,0 +1,99 @@
+from pathlib import Path
+
+import pytest
+
+from pr_duet.diff import Anchor, DiffMap, anchor, parse_new_side
+
+
+@pytest.fixture
+def dm(fixtures: Path) -> DiffMap:
+    return parse_new_side((fixtures / "sample.patch").read_text())
+
+
+def test_parses_hunks_context_and_added(dm: DiffMap):
+    assert dm.files["src/app/retry.py"] == {8, 9, 10, 11, 12, 13, 14, 15, 30, 31, 32, 33}
+    assert dm.added["src/app/retry.py"] == {10, 11, 32, 33}
+    assert dm.files["src/app/new.py"] == {1, 2} and dm.added["src/app/new.py"] == {1, 2}
+
+
+def test_skips_deleted_binary_and_rename_only(dm: DiffMap):
+    assert "src/app/old.py" not in dm.files
+    assert "assets/logo.png" not in dm.files
+    assert "src/app/moved_to.py" in dm.files and dm.files["src/app/moved_to.py"] == set()
+    assert "src/app/moved_from.py" not in dm.files
+
+
+def test_added_line_starting_with_plus_plus_is_hunk_content_not_a_header():
+    patch = (
+        "diff --git a/x.cpp b/x.cpp\n--- a/x.cpp\n+++ b/x.cpp\n"
+        "@@ -1,2 +1,3 @@\n int i = 0;\n+++ i;\n return i;\n"
+        "@@ -10,1 +11,2 @@\n int j;\n+-- j;\n"
+    )
+    dm = parse_new_side(patch)
+    assert set(dm.files) == {"x.cpp"}
+    assert dm.added["x.cpp"] == {2, 12}
+    assert dm.files["x.cpp"] == {1, 2, 3, 11, 12}
+
+
+def test_c_quoted_header_paths_are_decoded():
+    # git writes a path with a double quote, backslash, control character or (with core.quotePath on) a non-ASCII
+    # byte as a C string: wrapped in double quotes, \t-style escapes, \NNN octal bytes ("\320\277" is п in UTF-8)
+    patch = (
+        'diff --git "a/\\320\\277.md" "b/\\320\\277.md"\n--- "a/\\320\\277.md"\n+++ "b/\\320\\277.md"\n'
+        "@@ -1 +1,2 @@\n a\n+b\n"
+        'diff --git a/q.md "b/t\\tq\\"u\\\\o.md"\nsimilarity index 100%\nrename from q.md\nrename to "t\\tq\\"u\\\\o.md"\n'
+        'diff --git a/s.md "b/s\\"p.md"\n--- a/s.md\n+++ "b/s\\"p.md"\n@@ -1 +1 @@\n-x\n+y\n'
+    )
+    dm = parse_new_side(patch)
+    assert set(dm.files) == {"п.md", 't\tq"u\\o.md', 's"p.md'}
+    assert dm.files["п.md"] == {1, 2} and dm.added["п.md"] == {2}
+    assert dm.added['s"p.md'] == {1}
+    assert anchor(dm, "п.md", 2, 2) == Anchor("п.md", 2, None, "")
+
+
+def test_lines_break_on_newline_only():
+    # str.splitlines also breaks on \x0c, \x0b, \x1c-\x1e, \x85 and  ; git and GitHub count \n only
+    head = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
+    dm = parse_new_side(head + "@@ -1,3 +1,4 @@\n a\n+\x0c\n b\n+c\n")
+    assert dm.files["x.py"] == {1, 2, 3, 4} and dm.added["x.py"] == {2, 4}
+    dm = parse_new_side(head + "@@ -1,2 +1,4 @@\n a\n+x y\n+p\x85q\n b\n")
+    assert dm.files["x.py"] == {1, 2, 3, 4} and dm.added["x.py"] == {2, 3}
+    # a bare carriage return inside a line is not a line break either
+    dm = parse_new_side(head + "@@ -1,2 +1,3 @@\n a\n+x\ry\n b\n")
+    assert dm.files["x.py"] == {1, 2, 3} and dm.added["x.py"] == {2}
+    # CRLF files keep their \r on every content line; headers and hunk marks still parse
+    dm = parse_new_side(head + "@@ -1,2 +1,3 @@\n a\r\n+b\r\n c\r\n")
+    assert dm.files["x.py"] == {1, 2, 3} and dm.added["x.py"] == {2}
+
+
+def test_pure_deletion_hunk_keeps_context_only(dm: DiffMap):
+    assert dm.files["src/app/shrunk.py"] == {1, 2, 3}
+    assert dm.added["src/app/shrunk.py"] == set()
+
+
+def test_exact_single_and_multi_line_anchor(dm: DiffMap):
+    assert anchor(dm, "src/app/retry.py", 10, 10) == Anchor("src/app/retry.py", 10, None, "")
+    assert anchor(dm, "src/app/retry.py", 12, 14) == Anchor("src/app/retry.py", 14, 12, "")
+
+
+def test_outside_diff_snaps_to_nearest_added_line(dm: DiffMap):
+    a = anchor(dm, "src/app/retry.py", 20, 22)
+    assert a.line == 11 and a.start_line is None
+    assert a.note == "reported at lines 20-22, outside the diff; anchored to the nearest changed line"
+    assert anchor(dm, "src/app/retry.py", 40, 40).line == 33
+    assert anchor(dm, "src/app/retry.py", 9, 10).line == 10  # partly in diff still snaps to one line
+
+
+def test_file_with_no_added_lines_uses_context(dm: DiffMap):
+    assert anchor(dm, "src/app/shrunk.py", 10, 10).line == 3
+
+
+def test_unknown_or_empty_file_returns_none(dm: DiffMap):
+    assert anchor(dm, "src/app/old.py", 1, 1) is None
+    assert anchor(dm, "assets/logo.png", 1, 1) is None
+    assert anchor(dm, "src/app/moved_to.py", 1, 1) is None
+    assert anchor(dm, "nope.py", 1, 1) is None
+
+
+def test_empty_patch():
+    assert parse_new_side("") == DiffMap({}, {})

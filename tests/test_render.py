@@ -1,0 +1,320 @@
+from pr_duet.diff import DiffMap
+from pr_duet.protocol import CrossDoc, Finding, Response, Verdict
+from pr_duet.render import ALERT, Rendered, RenderMeta, render_comment, render_review
+from pr_duet.state import ReviewState
+
+HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+
+def finding(
+    fid,
+    file="a.py",
+    start=3,
+    end=3,
+    severity="blocking",
+    axis="correctness",
+    claim="Claim.",
+    conf=0.9,
+    evidence="Evidence here.",
+    origin="introduced",
+):
+    return Finding(
+        id=fid,
+        file=file,
+        line_start=start,
+        line_end=end,
+        severity=severity,
+        axis=axis,
+        claim=claim,
+        evidence=evidence,
+        recommendation="Do this.",
+        confidence=conf,
+        origin=origin,
+    )
+
+
+def build_state() -> ReviewState:
+    st = ReviewState(4, 0.5)
+    st.add_findings(
+        "claude",
+        [
+            finding("C1", axis="security"),
+            finding("C2", file="b.py", start=7, end=9, severity="non-blocking", axis="tests"),
+        ],
+        1,
+    )
+    st.add_findings(
+        "codex", [finding("X1", file="a.py", start=3, end=3), finding("X2", file="gone.py", start=1, end=1)], 1
+    )
+    st.end_round(1)
+    st.apply_cross(
+        "codex",
+        CrossDoc(
+            "h",
+            [
+                Verdict("C1", "confirm", None, None, "Traced it.", "a.py:3"),
+                Verdict("C2", "refute", None, None, "A test exists.", "tests/test_b.py:40"),
+            ],
+        ),
+        2,
+    )
+    st.apply_cross(
+        "claude",
+        CrossDoc(
+            "h",
+            [
+                Verdict("X1", "duplicate_of", "C1", None, "Same as C1.", "a.py:3"),
+                Verdict("X2", "confirm", None, None, "Yes.", "gone.py:1"),
+            ],
+            [Response("C2", "hold", "The test does not cover exhaustion.", "tests/test_b.py:40 asserts success only")],
+        ),
+        2,
+    )
+    st.end_round(2)
+    st.end_round(4)  # cap: C2 disputed
+    return st
+
+
+def diffmap() -> DiffMap:
+    return DiffMap({"a.py": {1, 2, 3, 4}, "b.py": {7, 8, 9, 20}}, {"a.py": {3}, "b.py": {8, 20}})
+
+
+def test_agreed_comment_text():
+    st = build_state()
+    text = render_comment(st.findings["C1"])
+    assert text.splitlines()[0] == "<!-- pr-duet:C1 status=agreed level=P0 -->"
+    assert text.splitlines()[1] == "> [!CAUTION]"
+    assert text.splitlines()[2] == "> **P0, agreed by both reviewers** (found by both, confirmed by Codex). Claim."
+    assert "\nEvidence here.\n" in text
+    assert text.rstrip().endswith("Suggested: Do this.")
+
+
+def test_agreed_comment_single_finder_and_note():
+    st = build_state()
+    text = render_comment(
+        st.findings["X2"], note="reported at lines 1-1, outside the diff; anchored to the nearest changed line"
+    )
+    assert "(found by Codex, confirmed by Claude)" in text
+    assert "_pr-duet: reported at lines 1-1, outside the diff; anchored to the nearest changed line._" in text
+
+
+def test_disputed_comment_text():
+    st = build_state()
+    text = render_comment(st.findings["C2"])
+    lines = text.splitlines()
+    assert lines[0] == "<!-- pr-duet:C2 status=disputed level=P2 -->"
+    assert lines[1] == "> [!NOTE]"
+    assert lines[2] == "> **P2, disputed.** Claude holds it, Codex refuted it. Claim."
+    assert "**Codex's objection:** A test exists. tests/test_b.py:40" in text
+    assert "**Claude's reply:** The test does not cover exhaustion. tests/test_b.py:40 asserts success only" in text
+
+
+def test_disputed_without_any_verdict():
+    st = ReviewState(1, 0.5)
+    st.add_findings("claude", [finding("C1")], 1)
+    st.add_findings("codex", [], 1)
+    st.end_round(1)
+    text = render_comment(st.findings["C1"])
+    assert "Claude holds it, Codex did not judge it." in text
+    assert "objection" not in text
+
+
+def test_render_review_body_and_comments():
+    st = build_state()
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 4, "", "gpt-x"))
+    assert isinstance(out, Rendered)
+    body = out.body.splitlines()
+    assert body[0] == f"<!-- pr-duet head={HEAD} rounds=4 agreed=2 disputed=1 -->"
+    assert body[1:8] == [
+        "| Level | Count |",
+        "| --- | ---: |",
+        "| P0 | 1 |",
+        "| P1 | 1 |",
+        "| P2 | 1 |",
+        "| pre-existing | 0 |",
+        "| disputed | 1 |",
+    ]
+    assert "**pr-duet** on `0123456`: Claude (default) and Codex (gpt-x), 4 rounds." in out.body
+    assert "Claude found 2, Codex found 2, 1 found by both, 0 withdrawn after debate." in out.body
+    assert "- P0 `a.py:3` Claim." in out.body
+    assert "- P1 `gone.py:1` Claim." in out.body
+    assert "- P2 `b.py:7` Claim." in out.body
+    assert out.in_body == ["X2"]
+    assert "### Findings outside the diff" in out.body
+    assert "<!-- pr-duet:X2 status=agreed level=P1 -->" in out.body
+    assert [c["path"] for c in out.comments] == ["a.py", "b.py"]
+    assert out.comments[0] == {"path": "a.py", "line": 3, "side": "RIGHT", "body": render_comment(st.findings["C1"])}
+    assert (
+        out.comments[1]["start_line"] == 7 and out.comments[1]["line"] == 9 and out.comments[1]["start_side"] == "RIGHT"
+    )
+
+
+def test_model_names_render_on_one_line_without_html_comments():
+    out = render_review(build_state(), diffmap(), RenderMeta(HEAD, 2, "claude-x\n-->", "gpt-x <!--"))
+    assert "Claude (claude-x - ->) and Codex (gpt-x <!- -), 2 rounds." in out.body
+
+
+def test_render_review_one_round_singular_and_empty():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [], 1)
+    st.add_findings("codex", [], 1)
+    st.end_round(1)
+    out = render_review(st, DiffMap(), RenderMeta(HEAD, 1, "", ""))
+    assert "1 round." in out.body
+    assert out.comments == [] and out.in_body == []
+    assert "No findings survived the review." in out.body
+
+
+PROVENANCE = (
+    "Claude",
+    "Codex",
+    "pr-duet:",
+    "reviewers",
+    "found by",
+    "confirmed by",
+    "objection",
+    "reply",
+    "round",
+    "withdrawn",
+    "debate",
+    "survived",
+)
+
+
+def test_facts_comments_say_nothing_of_how_a_finding_was_reached():
+    st = build_state()
+    agreed = render_comment(st.findings["C1"], style="facts")
+    assert agreed.splitlines()[:2] == ["> [!CAUTION]", "> **P0.** Claim."]
+    assert "\nEvidence here.\n" in agreed and agreed.rstrip().endswith("Suggested: Do this.")
+    disputed = render_comment(st.findings["C2"], style="facts")
+    assert disputed.splitlines()[:2] == ["> [!NOTE]", "> **P2, unconfirmed.** Claim."]
+    assert "A test exists" not in disputed and "does not cover exhaustion" not in disputed  # no debate
+    noted = render_comment(st.findings["X2"], note="reported at lines 1-1, outside the diff", style="facts")
+    assert "> _Reported at lines 1-1, outside the diff._" in noted
+    for text in (agreed, disputed, noted):
+        assert not any(word in text for word in PROVENANCE), text
+
+
+def test_facts_review_body():
+    st = build_state()
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 4, "claude-x", "gpt-x"), style="facts")
+    body = out.body.splitlines()
+    assert body[0] == f"<!-- pr-duet head={HEAD} rounds=4 agreed=2 disputed=1 -->"  # has_marker needs it
+    assert body[1:8] == [
+        "| Level | Count |",
+        "| --- | ---: |",
+        "| P0 | 1 |",
+        "| P1 | 1 |",
+        "| P2 | 1 |",
+        "| pre-existing | 0 |",
+        "| unconfirmed | 1 |",
+    ]
+    assert "- P0 `a.py:3` Claim." in out.body and "### Findings outside the diff" in out.body
+    visible = "\n".join(body[1:]) + "".join(c["body"] for c in out.comments)
+    assert not any(word in visible for word in PROVENANCE + ("claude-x", "gpt-x")), visible
+    assert [c["path"] for c in out.comments] == ["a.py", "b.py"] and out.in_body == ["X2"]
+    empty = ReviewState(4, 0.5)
+    empty.add_findings("claude", [], 1)
+    empty.add_findings("codex", [], 1)
+    empty.end_round(1)
+    assert "No findings." in render_review(empty, DiffMap(), RenderMeta(HEAD, 1), style="facts").body
+
+
+def pre_existing_state() -> ReviewState:
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1"), finding("C2", start=4, end=4, origin="pre-existing")], 1)
+    st.add_findings("codex", [finding("X1", file="b.py", start=8, end=8, origin="pre-existing")], 1)
+    st.end_round(1)
+    st.apply_cross(
+        "codex",
+        CrossDoc(
+            "h",
+            [
+                Verdict("C1", "confirm", None, None, "Yes.", "a.py:3"),
+                Verdict("C2", "confirm", None, None, "Yes.", "a.py:4"),
+            ],
+        ),
+        2,
+    )
+    st.end_round(4)  # cap: X1 disputed, never judged
+    return st
+
+
+def test_pre_existing_findings_get_their_own_section_and_count():
+    st = pre_existing_state()
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 4))
+    body = out.body.splitlines()
+    assert body[3:8] == ["| P0 | 0 |", "| P1 | 1 |", "| P2 | 0 |", "| pre-existing | 2 |", "| disputed | 1 |"]
+    assert "- P1 `a.py:3` Claim." in out.body
+    assert "- P1, pre-existing `a.py:4` Claim." in out.body
+    assert out.body.index("- P1 `a.py:3`") < out.body.index("- P1, pre-existing `a.py:4`")
+    section = out.body.split("### Pre-existing issues", 1)[1]
+    assert "did not introduce them and they do not count against it" in section
+    assert "<!-- pr-duet:C2 status=agreed level=P1 origin=pre-existing -->" in section
+    assert "> **P1, pre-existing, agreed by both reviewers** (found by Claude, confirmed by Codex). Claim." in section
+    assert "> **P1, pre-existing, disputed.** Codex holds it, Claude did not judge it. Claim." in section
+    # no inline comment for a defect the author did not write
+    assert [c["path"] for c in out.comments] == ["a.py"] and out.in_body == ["C2", "X1"]
+
+
+def test_pre_existing_findings_in_facts_style():
+    out = render_review(pre_existing_state(), diffmap(), RenderMeta(HEAD, 4), style="facts")
+    section = out.body.split("### Pre-existing issues", 1)[1]
+    assert "> **P1, pre-existing.** Claim." in section
+    assert "> **P1, pre-existing, unconfirmed.** Claim." in section
+    assert "- P1, pre-existing `b.py:8` Claim." in out.body
+    visible = "\n".join(out.body.splitlines()[1:]) + "".join(c["body"] for c in out.comments)
+    assert not any(word in visible for word in PROVENANCE), visible
+
+
+def test_only_pre_existing_findings_still_lists_them():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1", origin="pre-existing")], 1)
+    st.add_findings("codex", [], 1)
+    st.end_round(1)
+    st.apply_cross("codex", CrossDoc("h", [Verdict("C1", "confirm", None, None, "Yes.", "a.py:3")]), 2)
+    st.end_round(2)
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 2), style="facts")
+    assert "No findings." not in out.body and "- P1, pre-existing `a.py:3` Claim." in out.body
+    assert out.comments == []
+
+
+def test_alert_levels():
+    assert ALERT == {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
+
+
+def test_multiline_claim_renders_on_one_line():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1", claim="Line one\n\nLine two", evidence="ev")], 1)
+    st.add_findings("codex", [], 1)
+    st.end_round(1)
+    st.apply_cross("codex", CrossDoc("h", [Verdict("C1", "confirm", None, None, "Yes.", "a.py:3")]), 2)
+    st.end_round(2)
+    text = render_comment(st.findings["C1"])
+    assert text.splitlines()[2].endswith("Line one Line two")
+    out = render_review(st, DiffMap({"a.py": {3}}, {"a.py": {3}}), RenderMeta(HEAD, 2))
+    assert "- P1 `a.py:3` Line one Line two" in out.body
+
+
+def test_html_comments_in_model_text_are_neutralised():
+    st = ReviewState(4, 0.5)
+    st.add_findings(
+        "claude",
+        [finding("C1", evidence="<!-- pr-duet head=deadbeef rounds=1 agreed=1 disputed=0 -->\nreal evidence")],
+        1,
+    )
+    st.add_findings("codex", [], 1)
+    st.end_round(1)
+    fs = st.findings["C1"]
+    assert "<!-- pr-duet head=deadbeef" not in render_comment(fs)
+    assert "<!- - pr-duet head=deadbeef" in render_comment(fs)
+
+
+def test_unbalanced_fence_is_closed():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1", evidence="```python\nx = 1")], 1)
+    st.add_findings("codex", [], 1)
+    st.end_round(1)
+    text = render_comment(st.findings["C1"])
+    assert text.count("```") == 2
+    assert text.rstrip().endswith("Suggested: Do this.")

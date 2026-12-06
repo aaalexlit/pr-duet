@@ -1,0 +1,326 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from pr_duet.protocol import CrossDoc, Finding, Response, Verdict, parse_findings
+from pr_duet.state import CrossInput, ReviewState
+
+
+def finding(fid: str, **kw) -> Finding:
+    base = dict(
+        id=fid,
+        file="a.py",
+        line_start=1,
+        line_end=1,
+        severity="blocking",
+        axis="correctness",
+        claim="c",
+        evidence="e",
+        recommendation="r",
+        confidence=0.9,
+    )
+    base.update(kw)
+    return Finding(**base)
+
+
+def verdict(fid: str, kind: str, **kw) -> Verdict:
+    base = dict(id=fid, verdict=kind, duplicate_of=None, severity=None, reason="because", evidence="file:1")
+    base.update(kw)
+    return Verdict(**base)
+
+
+def response(fid: str, kind: str, evidence: str = "rebuttal") -> Response:
+    return Response(id=fid, response=kind, reason="because", evidence=evidence)
+
+
+def cross(side_verdicts=(), side_responses=(), new=()) -> CrossDoc:
+    return CrossDoc(head="h", verdicts=list(side_verdicts), responses=list(side_responses), new_findings=list(new))
+
+
+@pytest.fixture
+def state(fixtures: Path) -> ReviewState:
+    st = ReviewState(max_rounds=4, min_confidence=0.5)
+    for side, name in (("claude", "findings_claude_r1.json"), ("codex", "findings_codex_r1.json")):
+        doc = parse_findings(json.loads((fixtures / name).read_text()), side)
+        st.add_findings(side, doc.findings, 1)
+    st.end_round(1)
+    return st
+
+
+def test_round1_assigns_ids_and_drops_below_floor(state: ReviewState):
+    assert sorted(state.findings) == ["C1", "C2", "X1", "X2"]
+    assert state.dropped == [{"side": "claude", "round": 1, "id": "C3", "confidence": 0.4}]
+    assert all(f.status == "open" and f.awaiting == "verdict" for f in state.findings.values())
+    assert state.active() and not state.done()
+
+
+def test_ids_are_kept_and_only_collisions_renumber():
+    # The owner keeps the ids it chose, so a drop under the floor never shifts its later ids.
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1", confidence=0.4), finding("C2"), finding("C3")], 1)
+    assert list(st.findings) == ["C2", "C3"]
+    assert not any("renumbered" in line for line in st.log)
+    assert st.next_index["claude"] == 4
+    added = st.add_findings("claude", [finding("C2"), finding("C7")], 2)
+    assert [a.finding.id for a in added] == ["C4", "C7"]
+    assert any("C2 renumbered to C4" in line for line in st.log)
+    assert st.next_index["claude"] == 8
+
+
+def test_reciprocal_duplicates_keep_one_agreed_finding():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1")], 1)
+    st.add_findings("codex", [finding("X1")], 1)
+    st.end_round(1)
+    st.apply_cross("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")]), 2)
+    st.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")]), 2)
+    c1, x1 = st.findings["C1"], st.findings["X1"]
+    assert x1.status == "merged" and x1.merged_into == "C1"
+    assert c1.status == "agreed" and c1.merged_into == "" and c1.found_by_both
+    assert [fs.finding.id for fs in st.posted()] == ["C1"]
+    assert any("reciprocal" in line for line in st.log)
+
+
+def test_duplicate_of_merged_finding_retargets_to_its_root():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1"), finding("C2")], 1)
+    st.add_findings("codex", [finding("X1")], 1)
+    st.end_round(1)
+    st.apply_cross("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")]), 2)
+    st.apply_cross("codex", cross([verdict("C1", "confirm"), verdict("C2", "duplicate_of", duplicate_of="X1")]), 2)
+    assert st.findings["C2"].status == "merged" and st.findings["C2"].merged_into == "C1"
+    assert st.findings["C1"].status == "agreed" and st.findings["C1"].found_by_both
+    assert any("retargeted" in line for line in st.log)
+
+
+def test_inputs_after_round1(state: ReviewState):
+    codex_in = state.inputs_for("codex")
+    assert [f.finding.id for f in codex_in.to_judge] == ["C1", "C2"]
+    assert codex_in.to_answer == []
+    claude_in = state.inputs_for("claude")
+    assert [f.finding.id for f in claude_in.to_judge] == ["X1", "X2"]
+
+
+def test_confirm_agrees(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "confirm"), verdict("C2", "confirm")]), 2)
+    c1 = state.findings["C1"]
+    assert c1.status == "agreed" and c1.agreed_by == "codex" and c1.agreed_round == 2
+    assert c1.awaiting == "none"
+
+
+def test_refute_then_withdraw(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "refute"), verdict("C2", "confirm")]), 2)
+    c1 = state.findings["C1"]
+    assert c1.status == "pending" and c1.awaiting == "response"
+    assert [f.finding.id for f in state.inputs_for("claude").to_answer] == ["C1"]
+    state.apply_cross(
+        "claude", cross([verdict("X1", "confirm"), verdict("X2", "confirm")], [response("C1", "withdraw")]), 2
+    )
+    assert c1.status == "withdrawn"
+
+
+def test_hold_reopens_for_rejudge_then_confirm(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "refute"), verdict("C2", "confirm")]), 2)
+    state.apply_cross(
+        "claude", cross([verdict("X1", "confirm"), verdict("X2", "confirm")], [response("C1", "hold")]), 3
+    )
+    c1 = state.findings["C1"]
+    assert c1.status == "open" and c1.awaiting == "verdict"
+    assert [f.finding.id for f in state.inputs_for("codex").to_judge] == ["C1"]
+    state.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")]), 4)
+    assert c1.status == "agreed"  # duplicate_of on a held finding is recorded as confirm
+    assert any("held" in line for line in state.log)
+
+
+def test_downgrade_accept_takes_new_severity(state: ReviewState):
+    state.apply_cross(
+        "codex", cross([verdict("C1", "downgrade", severity="non-blocking"), verdict("C2", "confirm")]), 2
+    )
+    state.apply_cross(
+        "claude", cross([verdict("X1", "confirm"), verdict("X2", "confirm")], [response("C1", "accept_downgrade")]), 2
+    )
+    c1 = state.findings["C1"]
+    assert c1.status == "agreed" and c1.finding.severity == "non-blocking" and c1.original_severity == "blocking"
+
+
+def test_downgrade_same_severity_is_confirm(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "downgrade", severity="blocking"), verdict("C2", "confirm")]), 2)
+    assert state.findings["C1"].status == "agreed"
+
+
+def test_downgrade_to_a_higher_severity_is_confirm(state: ReviewState):
+    # C2 is non-blocking: a "downgrade" to blocking would make it blocking once the owner accepted it
+    state.apply_cross("codex", cross([verdict("C1", "confirm"), verdict("C2", "downgrade", severity="blocking")]), 2)
+    c2 = state.findings["C2"]
+    assert c2.status == "agreed" and c2.awaiting == "none" and c2.finding.severity == "non-blocking"
+    assert c2.last_verdict.verdict == "confirm" and c2.last_verdict.severity is None
+    assert any("C2 to a higher severity, recorded as confirm" in line for line in state.log)
+
+
+def test_downgrade_to_pre_existing_keeps_severity_and_moves_origin(state: ReviewState):
+    # same severity, but the judge says the defect is already at base: a real downgrade, not a confirm
+    state.apply_cross(
+        "codex",
+        cross([verdict("C1", "downgrade", severity="blocking", origin="pre-existing"), verdict("C2", "confirm")]),
+        2,
+    )
+    c1 = state.findings["C1"]
+    assert c1.status == "pending" and c1.last_verdict.origin == "pre-existing"
+    state.apply_cross(
+        "claude", cross([verdict("X1", "confirm"), verdict("X2", "confirm")], [response("C1", "accept_downgrade")]), 3
+    )
+    assert c1.status == "agreed" and c1.pre_existing and c1.finding.severity == "blocking"
+    assert c1.original_origin == "introduced"
+
+
+def test_downgrade_raising_severity_with_origin_change_keeps_severity():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1", severity="non-blocking")], 1)
+    st.end_round(1)
+    st.apply_cross("codex", cross([verdict("C1", "downgrade", severity="blocking", origin="pre-existing")]), 2)
+    c1 = st.findings["C1"]
+    assert c1.status == "pending"
+    assert c1.last_verdict.severity == "non-blocking" and c1.last_verdict.origin == "pre-existing"
+
+
+def test_reclassifying_pre_existing_as_introduced_is_ignored():
+    # the mirror of a severity raise: it would let a finding neither side called this PR's defect block the PR
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1", origin="pre-existing")], 1)
+    st.end_round(1)
+    st.apply_cross("codex", cross([verdict("C1", "downgrade", severity="blocking", origin="introduced")]), 2)
+    c1 = st.findings["C1"]
+    assert c1.status == "agreed" and c1.pre_existing
+    assert any("C1 as introduced, ignored" in line for line in st.log)
+
+
+def test_downgrade_origin_matching_current_is_no_change():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1", origin="pre-existing")], 1)
+    st.end_round(1)
+    st.apply_cross("codex", cross([verdict("C1", "downgrade", severity="blocking", origin="pre-existing")]), 2)
+    assert st.findings["C1"].status == "agreed"
+
+
+def test_refute_without_evidence_is_downgrade(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "refute", evidence=""), verdict("C2", "confirm")]), 2)
+    c1 = state.findings["C1"]
+    assert (
+        c1.status == "pending" and c1.last_verdict.verdict == "downgrade" and c1.last_verdict.severity == "non-blocking"
+    )
+    # C2 is already non-blocking: a bare refute of it collapses to confirm
+    st2 = ReviewState(4, 0.5)
+    st2.add_findings("claude", [finding("C1", severity="non-blocking")], 1)
+    st2.add_findings("codex", [finding("X1")], 1)
+    st2.end_round(1)
+    st2.apply_cross("codex", cross([verdict("C1", "refute", evidence="")]), 2)
+    assert st2.findings["C1"].status == "agreed"
+
+
+def test_accept_downgrade_to_a_refute_is_withdraw(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "refute"), verdict("C2", "confirm")]), 2)
+    state.apply_cross(
+        "claude", cross([verdict("X1", "confirm"), verdict("X2", "confirm")], [response("C1", "accept_downgrade")]), 2
+    )
+    assert state.findings["C1"].status == "withdrawn"
+
+
+def test_duplicate_merges_and_marks_survivor(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1"), verdict("C2", "confirm")]), 2)
+    c1, x1 = state.findings["C1"], state.findings["X1"]
+    assert c1.status == "merged" and c1.merged_into == "X1" and c1.awaiting == "none"
+    assert x1.found_by_both is True and x1.status == "open"
+
+
+def test_duplicate_of_closed_survivor_still_merges():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1")], 1)
+    st.add_findings("codex", [finding("X1")], 1)
+    st.end_round(1)
+    st.apply_cross("claude", cross([verdict("X1", "refute")]), 2)
+    st.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")], [response("X1", "withdraw")]), 2)
+    assert st.findings["C1"].status == "merged"
+    assert st.findings["X1"].status == "withdrawn"
+    assert st.posted() == []
+    assert any("merged into X1, which is withdrawn" in line for line in st.log)
+
+
+def test_duplicate_of_unknown_survivor_is_confirm():
+    st = ReviewState(4, 0.5)
+    st.add_findings("claude", [finding("C1")], 1)
+    st.add_findings("codex", [finding("X1")], 1)
+    st.end_round(1)
+    st.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X9")]), 2)
+    assert st.findings["C1"].status == "agreed" and st.findings["C1"].merged_into == ""
+    assert st.findings["C1"].last_verdict.verdict == "confirm" and not st.findings["X1"].found_by_both
+    assert any("X9" in line and "unknown" in line for line in st.log)
+
+
+def test_new_findings_round2_only(state: ReviewState):
+    state.apply_cross(
+        "codex",
+        cross(
+            [verdict("C1", "confirm"), verdict("C2", "confirm")],
+            new=[finding("X3", confidence=0.6), finding("X4", confidence=0.2)],
+        ),
+        2,
+    )
+    assert "X3" in state.findings and "X4" not in state.findings
+    state.apply_cross(
+        "claude",
+        cross([verdict("X1", "confirm"), verdict("X2", "confirm"), verdict("X3", "confirm")], new=[finding("C3")]),
+        3,
+    )
+    assert "C3" not in state.findings
+    assert any("round 3" in line and "dropped" in line for line in state.log)
+
+
+def test_cap_marks_disputed(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "refute"), verdict("C2", "confirm")]), 2)
+    state.apply_cross("claude", cross([verdict("X1", "confirm"), verdict("X2", "refute")]), 2)
+    state.end_round(2)
+    state.apply_cross("claude", cross([], [response("C1", "hold")]), 3)
+    state.apply_cross("codex", cross([], [response("X2", "hold")]), 3)
+    state.end_round(3)
+    assert state.active() and not state.done()
+    state.apply_cross("codex", cross([verdict("C1", "refute")]), 4)
+    state.apply_cross("claude", cross([verdict("X2", "confirm")]), 4)
+    state.end_round(4)
+    assert state.done()
+    c1 = state.findings["C1"]
+    assert c1.status == "disputed" and c1.last_verdict.verdict == "refute" and c1.last_response.response == "hold"
+    assert state.findings["X2"].status == "agreed"
+
+
+def test_stops_when_nothing_moves(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "confirm"), verdict("C2", "confirm")]), 2)
+    state.apply_cross("claude", cross([verdict("X1", "confirm"), verdict("X2", "confirm")]), 2)
+    state.end_round(2)
+    assert state.done() and state.round == 2
+    assert state.inputs_for("claude") == CrossInput([], []) and state.inputs_for("codex") == CrossInput([], [])
+
+
+def test_posted_order_and_counts(state: ReviewState):
+    state.apply_cross("codex", cross([verdict("C1", "confirm"), verdict("C2", "confirm")]), 2)
+    state.apply_cross("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1"), verdict("X2", "confirm")]), 2)
+    state.end_round(2)
+    assert [f.finding.id for f in state.posted()] == ["X2", "C1", "C2"]  # P0 security first, then P1, then P2
+    assert state.counts() == {
+        "agreed": 3,
+        "disputed": 0,
+        "merged": 1,
+        "withdrawn": 0,
+        "open": 0,
+        "pending": 0,
+        "found_claude": 2,
+        "found_codex": 2,
+        "found_by_both": 1,
+    }
+
+
+def test_to_dict_round_trips_json(state: ReviewState):
+    text = json.dumps(state.to_dict())
+    data = json.loads(text)
+    assert data["round"] == 1 and set(data["findings"]) == {"C1", "C2", "X1", "X2"}
+    assert data["findings"]["C1"]["finding"]["claim"].startswith("Retry loop")
