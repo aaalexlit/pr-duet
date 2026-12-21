@@ -29,11 +29,11 @@ Both sides get the same brief, built by `briefs.round1_brief` from `prompts/roun
 - The standards files present at the worktree root (`briefs.STANDARDS`: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `CONTRIBUTING.md`, `CODING_STANDARDS.md`, `.github/PULL_REQUEST_TEMPLATE.md`), named as authoritative.
 - The user's directions and the existing PR comments, when there are any (see the next two sections).
 - A tools note that depends on the side and on network mode (`_tools_note`). With the network on it says `gh` is already pinned to the run's account, so a reviewer following the user's own CLAUDE.md does not prefix calls with `GH_TOKEN=$(gh auth token ...)`, which the scan refuses. Then a guard note saying a rejected call is refused, not run, and that more than `max_refusals` refusals abort the run (`_guard_note`).
-- The review bar, the origin rules, the numbering instruction and the `pr-duet.findings.v1` JSON schema.
+- The review bar, the origin rules, the numbering instruction and the `pr-duet.findings.v2` JSON schema.
 
 PR title, body and comments are sanitized before they reach a model (`briefs.sanitize`, `_sanitize`). Invisible characters (Unicode format characters and variation selectors) and HTML comments are removed, since those are the ways to hide text from a person reading the PR on GitHub. When a removed HTML comment may have been text a reader does see (left open, inside code, escaped, or spilling across lines), the text ends in `[cut]` and a note outside the PR text says text was lost. The detection rules are long and guarded by `tests/test_briefs.py`; change them only with those tests.
 
-Each side returns a `pr-duet.findings.v1` document. The document's `verdict` and `summary` are saved to `run.json` but do not affect the lifecycle.
+Each side returns a `pr-duet.findings.v2` document. The document's `verdict` and `summary` are saved to `run.json` but do not affect the lifecycle.
 
 ## User directions
 
@@ -130,11 +130,11 @@ stateDiagram-v2
 
 Both schemas are JSON Schema objects in `protocol.py`, passed to the CLIs as the output schema and printed in each brief. Every object sets `additionalProperties: false` and lists every property as required.
 
-`pr-duet.findings.v1` (round 1, and the shape of each `new_findings` item):
+`pr-duet.findings.v2` (round 1; each `new_findings` item has the shape of a `findings` item, and has no `priors`):
 
 ```json
 {
-  "schema": "pr-duet.findings.v1",
+  "schema": "pr-duet.findings.v2",
   "head": "<head sha>",
   "verdict": "approve | needs-attention",
   "summary": "ship/no-ship read",
@@ -150,17 +150,21 @@ Both schemas are JSON Schema objects in `protocol.py`, passed to the CLIs as the
       "evidence": "trigger, code path, quoted lines, command and output",
       "recommendation": "concrete change",
       "confidence": 0.8,
-      "origin": "introduced | pre-existing"
+      "origin": "introduced | pre-existing",
+      "repeats": "G<comment id> or null"
     }
+  ],
+  "priors": [
+    { "id": "G11", "status": "fixed | declined | open", "reason": "one sentence" }
   ]
 }
 ```
 
-`pr-duet.cross.v1` (round 2 and later):
+`pr-duet.cross.v2` (round 2 and later):
 
 ```json
 {
-  "schema": "pr-duet.cross.v1",
+  "schema": "pr-duet.cross.v2",
   "head": "<head sha>",
   "verdicts": [
     { "id": "X1", "verdict": "confirm | refute | downgrade | duplicate_of",
@@ -183,6 +187,8 @@ Both schemas are JSON Schema objects in `protocol.py`, passed to the CLIs as the
 - `verdicts` must hold exactly the ids the side was asked to judge, and `responses` exactly the ids it owes, each once. An unknown, missing or repeated id fails the document.
 - A downgrade needs a `severity`. `origin` is kept only on a downgrade, and `duplicate_of` only on a `duplicate_of` verdict; on other verdicts both are cleared. A `duplicate_of` must name one of the judge's own existing ids. A `hold` needs non-empty `evidence`.
 - `new_findings` ids use the judge's own prefix.
+- `repeats` is required on every finding and must be a `G<n>` id (an earlier posted finding this one re-raises) or `null`. The parser checks only the shape: an id that is not among the priors is kept, and `state.py` logs and clears it.
+- `priors` (findings documents only) must hold exactly the prior ids given to the parser, each once, with `status` one of `fixed`, `declined` or `open`. With no priors it is `[]`. `parse_cross` takes the same `prior_ids` argument and checks `new_findings[*].repeats` the same way.
 
 The `head` field is echoed back but not compared with the PR head. When a document fails validation, `run.py` resumes the same session once with `prompts/correction.md`, which quotes the error. A second invalid document aborts the run with nothing posted.
 

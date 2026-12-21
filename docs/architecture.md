@@ -70,7 +70,7 @@ All modules live under `src/pr_duet/`.
 | `checkout.py` | Clone cache, PR fetch, detached worktree, agent-config strip, trusted-file copy, `.pr-duet/` inputs, fingerprint tripwire, worktree cleanup. |
 | `briefs.py` | Round-1, cross-examination and correction briefs, filled from the templates in `prompts/`; sanitizes PR text and comments. |
 | `prompts/` | `round1.md`, `cross.md`, `correction.md`: `string.Template` texts the briefs fill in. |
-| `protocol.py` | The `pr-duet.findings.v1` and `pr-duet.cross.v1` schemas, their dataclasses and strict parsing. See [review-protocol.md](review-protocol.md). |
+| `protocol.py` | The `pr-duet.findings.v2` and `pr-duet.cross.v2` schemas, their dataclasses and strict parsing. See [review-protocol.md](review-protocol.md). |
 | `state.py` | `ReviewState`: the deterministic finding lifecycle and stop condition. |
 | `render.py` | Deterministic review body and inline comments in the `facts` and `full` styles; folding comments into the body. See [rendering.md](rendering.md). |
 | `diff.py` | New-side line map of the unified diff, and anchoring of findings onto it. |

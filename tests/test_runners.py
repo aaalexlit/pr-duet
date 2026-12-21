@@ -198,11 +198,12 @@ def test_claude_start_command_and_result(claude, tmp_path: Path):
     assert isinstance(res, Result)
     assert res.session_id == "sess-claude-1"
     assert res.doc == {
-        "schema": "pr-duet.findings.v1",
+        "schema": "pr-duet.findings.v2",
         "head": "h",
         "verdict": "approve",
         "summary": "Clean.",
         "findings": [],
+        "priors": [],
     }
     assert res.commands == ["git log --oneline -3", "rg -n sleep src/"]
     assert res.tools == ["Bash", "Read", "Bash"]
@@ -271,7 +272,14 @@ def test_claude_errors(tmp_path: Path):
 
 @pytest.fixture
 def codex(tmp_path: Path, fixtures: Path):
-    doc = {"schema": "pr-duet.findings.v1", "head": "h", "verdict": "approve", "summary": "Fine.", "findings": []}
+    doc = {
+        "schema": "pr-duet.findings.v2",
+        "head": "h",
+        "verdict": "approve",
+        "summary": "Fine.",
+        "findings": [],
+        "priors": [],
+    }
     run = FakeRun((fixtures / "codex_stream.jsonl").read_text(), doc_file=doc)
     runner = CodexRunner(
         worktree=tmp_path, effort="high", model="", timeout_s=120, network=True, env={"PATH": "/usr/bin"}, run=run
@@ -394,11 +402,12 @@ def test_codex_falls_back_to_agent_message_when_no_output_file(tmp_path: Path, f
     runner = CodexRunner(tmp_path, "high", "", 60, network=True, env={}, run=run)
     res = runner.start("b", {}, tmp_path / "o")
     assert res.doc == {
-        "schema": "pr-duet.findings.v1",
+        "schema": "pr-duet.findings.v2",
         "head": "h",
         "verdict": "approve",
         "summary": "Fine.",
         "findings": [],
+        "priors": [],
     }
 
 
@@ -441,11 +450,12 @@ def test_codex_ignores_stale_doc_file(tmp_path: Path, fixtures: Path):
     runner = CodexRunner(tmp_path, "high", "", 60, network=True, env={}, run=run)
     res = runner.start("b", {}, out_dir)
     assert res.doc == {
-        "schema": "pr-duet.findings.v1",
+        "schema": "pr-duet.findings.v2",
         "head": "h",
         "verdict": "approve",
         "summary": "Fine.",
         "findings": [],
+        "priors": [],
     }
 
 

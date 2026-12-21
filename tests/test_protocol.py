@@ -66,7 +66,7 @@ def test_parse_findings_rejects(fixtures: Path, mutate, message):
 
 def cross_raw() -> dict:
     return {
-        "schema": "pr-duet.cross.v1",
+        "schema": "pr-duet.cross.v2",
         "head": "abc123abc123abc123abc123abc123abc123abc1",
         "verdicts": [
             {
@@ -117,6 +117,7 @@ def test_parse_cross_new_findings_use_judge_prefix():
             "recommendation": "r",
             "confidence": 0.6,
             "origin": "introduced",
+            "repeats": None,
         }
     ]
     doc = parse_cross(raw, "codex", {"C1", "C2"}, {"X2"})
@@ -177,3 +178,83 @@ def test_schemas_are_strict_objects():
         assert set(schema["required"]) == set(schema["properties"])
     item = FINDINGS_SCHEMA["properties"]["findings"]["items"]
     assert set(item["required"]) == set(item["properties"])
+
+
+def v2_raw(fixtures: Path) -> dict:
+    raw = load(fixtures, "findings_claude_r1.json")
+    raw["priors"] = [{"id": "G11", "status": "declined", "reason": "r"}]
+    raw["findings"][0]["repeats"] = "G11"
+    return raw
+
+
+def test_findings_v2_parses_priors_and_repeats(fixtures: Path):
+    doc = parse_findings(v2_raw(fixtures), "claude", prior_ids=frozenset({"G11"}))
+    assert doc.priors[0].status == "declined"
+    assert doc.priors[0].reason == "r"
+    assert doc.findings[0].repeats == "G11"
+    assert doc.findings[1].repeats is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d["priors"].clear(),
+        lambda d: d["priors"][0].__setitem__("id", "G12"),
+        lambda d: d["priors"].append(dict(d["priors"][0])),
+    ],
+    ids=["missing", "unknown", "repeated"],
+)
+def test_priors_must_match_given_ids(fixtures: Path, mutate):
+    raw = v2_raw(fixtures)
+    mutate(raw)
+    with pytest.raises(DocError, match="priors"):
+        parse_findings(raw, "claude", prior_ids=frozenset({"G11"}))
+
+
+def test_prior_status_enum(fixtures: Path):
+    raw = v2_raw(fixtures)
+    raw["priors"][0]["status"] = "maybe"
+    with pytest.raises(DocError, match="status"):
+        parse_findings(raw, "claude", prior_ids=frozenset({"G11"}))
+
+
+def test_unknown_repeats_is_kept_for_state(fixtures: Path):
+    raw = v2_raw(fixtures)
+    raw["findings"][0]["repeats"] = "G99"
+    doc = parse_findings(raw, "claude", prior_ids=frozenset({"G11"}))
+    assert doc.findings[0].repeats == "G99"
+
+
+@pytest.mark.parametrize("bad", ["C1", "g11", "G", "G1x", 11])
+def test_repeats_must_be_g_id_or_null(fixtures: Path, bad):
+    raw = v2_raw(fixtures)
+    raw["findings"][0]["repeats"] = bad
+    with pytest.raises(DocError, match="repeats"):
+        parse_findings(raw, "claude", prior_ids=frozenset({"G11"}))
+
+
+def test_missing_repeats_key_is_rejected(fixtures: Path):
+    raw = v2_raw(fixtures)
+    del raw["findings"][1]["repeats"]
+    with pytest.raises(DocError, match="repeats"):
+        parse_findings(raw, "claude", prior_ids=frozenset({"G11"}))
+
+
+def test_no_priors_given_empty_list_ok(fixtures: Path):
+    doc = parse_findings(load(fixtures, "findings_claude_r1.json"), "claude")
+    assert doc.priors == []
+
+
+def test_parse_cross_validates_new_finding_repeats():
+    raw = cross_raw()
+    item = {
+        "id": "X3", "file": "a.py", "line_start": 1, "line_end": 1, "severity": "blocking", "axis": "correctness",
+        "claim": "c", "evidence": "e", "recommendation": "r", "confidence": 0.6, "origin": "introduced",
+        "repeats": "G7",
+    }  # fmt: skip
+    raw["new_findings"] = [item]
+    doc = parse_cross(raw, "codex", {"C1", "C2"}, {"X2"}, prior_ids=frozenset({"G7"}))
+    assert doc.new_findings[0].repeats == "G7"
+    item["repeats"] = "C1"
+    with pytest.raises(DocError, match="repeats"):
+        parse_cross(raw, "codex", {"C1", "C2"}, {"X2"}, prior_ids=frozenset({"G7"}))

@@ -1,4 +1,4 @@
-"""pr-duet.findings.v1 and pr-duet.cross.v1: schemas, dataclasses, strict parsing."""
+"""pr-duet.findings.v2 and pr-duet.cross.v2: schemas, dataclasses, strict parsing."""
 
 from __future__ import annotations
 
@@ -15,10 +15,12 @@ AXES = ("correctness", "security", "spec", "standards", "tests", "docs")
 DOC_VERDICTS = ("approve", "needs-attention")
 VERDICTS = ("confirm", "refute", "downgrade", "duplicate_of")
 RESPONSES = ("hold", "withdraw", "accept_downgrade")
-FINDINGS_SCHEMA_NAME = "pr-duet.findings.v1"
-CROSS_SCHEMA_NAME = "pr-duet.cross.v1"
+PRIOR_STATUSES = ("fixed", "declined", "open")
+FINDINGS_SCHEMA_NAME = "pr-duet.findings.v2"
+CROSS_SCHEMA_NAME = "pr-duet.cross.v2"
 
 _ID_RE = re.compile(r"^[CX]\d+$")
+_PRIOR_ID_RE = re.compile(r"^G\d+$")
 
 
 class DocError(ValueError):
@@ -38,6 +40,7 @@ class Finding:
     recommendation: str
     confidence: float
     origin: str = "introduced"
+    repeats: str | None = None  # id of an earlier posted finding (G<comment id>) this one re-raises
 
 
 @dataclass
@@ -60,11 +63,19 @@ class Response:
 
 
 @dataclass
+class PriorStatus:
+    id: str
+    status: str
+    reason: str
+
+
+@dataclass
 class FindingsDoc:
     head: str
     verdict: str
     summary: str
     findings: list[Finding] = field(default_factory=list)
+    priors: list[PriorStatus] = field(default_factory=list)
 
 
 @dataclass
@@ -90,6 +101,7 @@ _FINDING_ITEM = {
         "recommendation": {"type": "string"},
         "confidence": {"type": "number"},
         "origin": {"type": "string", "enum": list(ORIGINS)},
+        "repeats": {"type": ["string", "null"]},
     },
     "required": [
         "id",
@@ -103,6 +115,7 @@ _FINDING_ITEM = {
         "recommendation",
         "confidence",
         "origin",
+        "repeats",
     ],
 }
 
@@ -115,8 +128,21 @@ FINDINGS_SCHEMA: dict[str, Any] = {
         "verdict": {"type": "string", "enum": list(DOC_VERDICTS)},
         "summary": {"type": "string"},
         "findings": {"type": "array", "items": _FINDING_ITEM},
+        "priors": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string"},
+                    "status": {"type": "string", "enum": list(PRIOR_STATUSES)},
+                    "reason": {"type": "string"},
+                },
+                "required": ["id", "status", "reason"],
+            },
+        },
     },
-    "required": ["schema", "head", "verdict", "summary", "findings"],
+    "required": ["schema", "head", "verdict", "summary", "findings", "priors"],
 }
 
 CROSS_SCHEMA: dict[str, Any] = {
@@ -176,6 +202,15 @@ def _enum(obj: dict, key: str, allowed: tuple[str, ...], where: str) -> str:
     return value
 
 
+def _repeats(obj: dict, where: str) -> str | None:
+    if "repeats" not in obj:
+        raise DocError(f"{where}: 'repeats' is required (a G<n> id or null)")
+    value = obj["repeats"]
+    if value is not None and (not isinstance(value, str) or not _PRIOR_ID_RE.match(value)):
+        raise DocError(f"{where}: 'repeats' must be a G<n> id or null, got {value!r}")
+    return value
+
+
 def _finding(obj: Any, side: str, where: str) -> Finding:
     if not isinstance(obj, dict):
         raise DocError(f"{where}: finding must be an object")
@@ -205,6 +240,7 @@ def _finding(obj: Any, side: str, where: str) -> Finding:
         recommendation=_str(obj, "recommendation", where, allow_empty=True),
         confidence=float(confidence),
         origin=_enum(obj, "origin", ORIGINS, where),
+        repeats=_repeats(obj, where),
     )
 
 
@@ -222,7 +258,25 @@ def _findings_list(items: Any, side: str, where: str) -> list[Finding]:
     return out
 
 
-def parse_findings(raw: Any, side: str) -> FindingsDoc:
+def _priors(items: Any, prior_ids: frozenset[str]) -> list[PriorStatus]:
+    if not isinstance(items, list):
+        raise DocError("'priors' must be a list")
+    try:
+        _exact_ids(items, set(prior_ids), "priors")
+    except DocError as e:
+        raise DocError(f"priors: {e}") from None
+    return [
+        PriorStatus(
+            id=item["id"],
+            status=_enum(item, "status", PRIOR_STATUSES, f"priors[{i}]"),
+            reason=_str(item, "reason", f"priors[{i}]", allow_empty=True),
+        )
+        for i, item in enumerate(items)
+    ]
+
+
+def parse_findings(raw: Any, side: str, prior_ids: frozenset[str] = frozenset()) -> FindingsDoc:
+    """Validate a findings document. `priors` must hold exactly `prior_ids`, each once."""
     if not isinstance(raw, dict):
         raise DocError("document must be a JSON object")
     if raw.get("schema") != FINDINGS_SCHEMA_NAME:
@@ -232,6 +286,7 @@ def parse_findings(raw: Any, side: str) -> FindingsDoc:
         verdict=_enum(raw, "verdict", DOC_VERDICTS, "document"),
         summary=_str(raw, "summary", "document", allow_empty=True),
         findings=_findings_list(raw.get("findings"), side, "findings"),
+        priors=_priors(raw.get("priors"), prior_ids),
     )
 
 
@@ -252,9 +307,18 @@ def _exact_ids(items: list[dict], expected: set[str], what: str) -> None:
 
 
 def parse_cross(
-    raw: Any, side: str, verdict_ids: set[str], response_ids: set[str], *, own_ids: set[str] | None = None
+    raw: Any,
+    side: str,
+    verdict_ids: set[str],
+    response_ids: set[str],
+    *,
+    own_ids: set[str] | None = None,
+    prior_ids: frozenset[str] = frozenset(),
 ) -> CrossDoc:
     """Validate a cross document. With `own_ids`, a duplicate_of must name one of them.
+
+    `prior_ids` is accepted for symmetry with parse_findings; `new_findings[*].repeats` is only
+    shape-checked, so an id outside it passes through for state.py to clear.
 
     See docs/review-protocol.md, Document shapes and validation.
     """

@@ -69,7 +69,7 @@ def test_round1_brief_fills_everything():
     assert "<pr_body>\nCloses DP-66.\n</pr_body>" in text
     assert "Number your findings `C1`, `C2`" in text
     assert "below 0.5 do not emit" in text
-    assert '"pr-duet.findings.v1"' in text
+    assert '"pr-duet.findings.v2"' in text
     assert "$" not in text.replace("$schema", "")  # every placeholder substituted
 
 
@@ -182,7 +182,7 @@ def test_cross_brief_round2_with_hold_and_new_findings_note():
     assert '"id": "X1"' in text and "Verdict: downgrade to non-blocking. Minor. a.py:1" in text
     assert "`verdicts` must contain exactly the ids C1, `responses` exactly the ids X1" in text
     assert "Do not add new findings" in text
-    assert '"pr-duet.cross.v1"' in text
+    assert '"pr-duet.cross.v2"' in text
     text2 = cross_brief(ctx(side="codex", start_index=2), 2, codex_in.to_judge, [])
     assert "you may add `new_findings`" in text2 and "`X2`" in text2
     assert "`responses` exactly the ids none" in text2
@@ -218,8 +218,8 @@ def test_cross_brief_lists_findings_as_json():
 
 
 def test_correction_brief():
-    text = correction_brief("verdicts[0]: 'verdict' must be one of ...", "pr-duet.cross.v1")
-    assert "did not validate as a `pr-duet.cross.v1` document" in text
+    text = correction_brief("verdicts[0]: 'verdict' must be one of ...", "pr-duet.cross.v2")
+    assert "did not validate as a `pr-duet.cross.v2` document" in text
     assert "verdicts[0]" in text
 
 

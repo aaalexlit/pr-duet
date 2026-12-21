@@ -35,11 +35,12 @@ HEAD_FIELDS = "number,title,body,author,headRefOid,baseRefOid,baseRefName,headRe
 
 def findings_doc(side: str, items: list[dict]) -> dict:
     return {
-        "schema": "pr-duet.findings.v1",
+        "schema": "pr-duet.findings.v2",
         "head": "h",
         "verdict": "needs-attention" if items else "approve",
         "summary": "s",
         "findings": items,
+        "priors": [],
     }
 
 
@@ -56,12 +57,13 @@ def finding(fid, file="app.py", line=1, severity="blocking", axis="correctness",
         "recommendation": "rec",
         "confidence": conf,
         "origin": origin,
+        "repeats": None,
     }
 
 
 def cross_doc(verdicts=(), responses=(), new=()) -> dict:
     return {
-        "schema": "pr-duet.cross.v1",
+        "schema": "pr-duet.cross.v2",
         "head": "h",
         "verdicts": list(verdicts),
         "responses": list(responses),
@@ -1183,7 +1185,7 @@ def test_artifacts_root_makes_relative_out_dir_absolute(tmp_path, monkeypatch):
 
 def test_invalid_doc_gets_one_correction(env):
     gh, ghrun = gh_for(env["head"], env["base"])
-    bad = {"schema": "pr-duet.findings.v1", "head": "h", "verdict": "lgtm", "summary": "", "findings": []}
+    bad = {"schema": "pr-duet.findings.v2", "head": "h", "verdict": "lgtm", "summary": "", "findings": [], "priors": []}
     runners, factory = make_runners([bad, findings_doc("claude", [])], [findings_doc("codex", [])])
     assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
     assert "did not validate" in runners["claude"].briefs[1] and runners["claude"].session_ids[1] == "claude-session-1"

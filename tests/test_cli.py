@@ -11,11 +11,12 @@ FAKES = Path(__file__).parent / "fakes"
 
 def findings_doc(items):
     return {
-        "schema": "pr-duet.findings.v1",
+        "schema": "pr-duet.findings.v2",
         "head": "h",
         "verdict": "needs-attention" if items else "approve",
         "summary": "s",
         "findings": items,
+        "priors": [],
     }
 
 
@@ -32,11 +33,12 @@ def finding(fid):
         "recommendation": "rec",
         "confidence": 0.9,
         "origin": "introduced",
+        "repeats": None,
     }
 
 
 def cross(verdicts=()):
-    return {"schema": "pr-duet.cross.v1", "head": "h", "verdicts": list(verdicts), "responses": [], "new_findings": []}
+    return {"schema": "pr-duet.cross.v2", "head": "h", "verdicts": list(verdicts), "responses": [], "new_findings": []}
 
 
 def confirm(fid):
