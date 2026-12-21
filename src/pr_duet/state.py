@@ -340,7 +340,12 @@ class ReviewState:
             "round": self.round,
             "max_rounds": self.max_rounds,
             "min_confidence": self.min_confidence,
-            "findings": {fid: asdict(fs) for fid, fs in self.findings.items()},
+            # held_back: a finding posted() leaves out although it settled agreed or disputed (a consumer of
+            # run.json mirrors posted() by it)
+            "findings": {
+                fid: {**asdict(fs), "held_back": fs.status in ("agreed", "disputed") and self._held_back(fs)}
+                for fid, fs in self.findings.items()
+            },
             "dropped": list(self.dropped),
             "priors": [prior_record(p) for p in self.priors.values()],
             "log": list(self.log),

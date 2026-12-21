@@ -601,3 +601,13 @@ def test_p0_outside_delta_kept_and_p1_dropped():
     )
     assert [fs.finding.id for fs in added] == ["X1"]
     assert st.dropped == [{"side": "claude", "round": 1, "id": "X2", "reason": "outside delta"}]
+
+
+def test_to_dict_marks_held_back_findings():
+    st = declined_state()
+    st.add_findings("codex", [finding("X1", axis="security", repeats="G1"), finding("X2", file="g.py")], 1)
+    for fs in st.findings.values():
+        fs.status, fs.awaiting = "disputed", "none"
+    findings = st.to_dict()["findings"]
+    assert findings["X1"]["held_back"] is True and findings["X2"]["held_back"] is False
+    assert [fs.finding.id for fs in st.posted()] == ["X2"]
