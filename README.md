@@ -92,6 +92,7 @@ pr-duet review <url> --yes --event request-changes                           # s
 pr-duet review <url> --no-network                                            # untrusted author: air-gapped reviewers
 pr-duet review <url> --style facts                                           # findings only, nothing about how they were reached
 pr-duet review <url> --directions 'Check the new retry loop for lost events'  # tell both reviewers what to pay attention to
+pr-duet review <url> --since <sha>                                           # review only what changed since an earlier head
 pr-duet post <url> --event approve                                           # post the review the last --dry-run printed, unchanged
 pr-duet post <url> --event comment --style full                              # or the dry run's other style
 pr-duet show <url>                                                           # last run's review and finding states
@@ -100,6 +101,8 @@ pr-duet show <url>                                                           # l
 In Claude Code, `/pr-duet <url>` runs one review and relays the result; on someone else's PR it shows the review first and asks which event to post with. `/pr-duet-loop <url>` works on your own PR: it reviews, has subagents fix the findings, commit and push, and reviews again until nothing is left to fix or its cycle cap is hit, then posts one final review.
 
 `--directions` goes into both reviewers' first brief, apart from the PR body, and is recorded in `run.json`. It only steers their attention: the reviewers look hardest where it points, and the review bar, their tools and their limits stay as they are. Single-quote the text: inside double quotes the shell runs backticks and `$(...)` and expands `$VAR` before pr-duet sees it.
+
+`--since <sha>` is for a follow-up review of a PR that changed after an earlier one. When `<sha>` (a full 40-character hex sha) is an ancestor of the head, the reviewers are scoped to `.pr-duet/delta.patch` (`git diff <sha> <head>`, limited to the PR diff's paths); the whole diff and the checkout stay as context. A new finding must anchor on a line the delta adds that is also in the PR diff (lines that came in from a merge of the base do not count). Otherwise (force-push or rebase, `<sha>` equal to the head or unknown, not a full sha) pr-duet warns and reviews the whole diff, and the run still succeeds. `run.json` records the outcome as `scope`.
 
 Exit codes: `0` posted, printed or skipped at the gate · `1` failure (nothing posted) · `2` usage · `3` this head already has a pr-duet review (exit 3; `--force` to post again). A closed or merged PR exits 1 without a review unless `--force` is given; a draft is reviewed as usual.
 

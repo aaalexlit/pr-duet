@@ -62,6 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="facts: findings only; full: also who found and judged each (default: style_own/style_others)",
     )
     r.add_argument("--directions", help="what the reviewers should pay attention to, as text added to their brief")
+    r.add_argument(
+        "--since",
+        metavar="SHA",
+        help="review only what changed since this commit; falls back to a full review if it is not an ancestor of head",
+    )
     r.add_argument("--max-rounds", type=int, dest="max_rounds")
     r.add_argument("--min-confidence", type=float, dest="min_confidence")
     r.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
@@ -144,6 +149,7 @@ def main(argv: list[str] | None = None, out: TextIO | None = None, err: TextIO |
             event=args.event,
             style=args.style,
             directions=args.directions,
+            since=args.since,
             repo_dir=args.repo_dir,
             out_dir=args.out_dir,
         )

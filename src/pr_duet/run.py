@@ -86,6 +86,7 @@ class RunOptions:
     event: str | None = None
     style: str | None = None  # None: the config's style_own or style_others
     directions: str | None = None  # what the user wants the reviewers to pay attention to
+    since: str | None = None  # review only what changed since this commit (a full review when it cannot be)
     repo_dir: Path | None = None
     out_dir: Path | None = None
     cwd: Path = field(default_factory=Path.cwd)
@@ -204,6 +205,7 @@ class _Run:
             "pr": asdict(info),
             "config": asdict(cfg),
             "checkout": {},
+            "scope": None,
             "rounds": {},
             "state": None,
             "review": None,
@@ -577,7 +579,8 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 # a copy in the worktree could leak through. Nothing from [repos].link goes in.
                 _say(err, f"network off: trusted files not copied ({', '.join(link.link)})")
                 link = None
-            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env)
+            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env, since=opts.since)
+            run.data["scope"] = checkout.scope
             run.data["checkout"] = {
                 "clone": str(clone),
                 "worktree": str(worktree),
@@ -588,7 +591,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 _say(err, w)
             if not checkout.patch.strip():
                 raise Abort("the diff is empty; nothing to review")
-            hits = scan_secrets(checkout.patch)
+            hits = scan_secrets(checkout.patch + checkout.delta_patch)
             if hits:
                 raise Abort(
                     f"the diff contains what looks like a secret ({_shown(hits)}); refusing to send it to a model"
@@ -597,6 +600,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
 
             state = ReviewState(cfg.max_rounds, cfg.min_confidence)
             state.set_priors(priors)
+            state.delta = checkout.delta_lines
             # The reviewers' own gh calls read GitHub as the run's account too, whichever account is active,
             # through a config dir in the owner-only run dir: outside the worktree and its caches, where a
             # sandboxed reviewer command may write, and removed when the run ends (a crashed run's copy, token
@@ -620,6 +624,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 comments=pr_comments,
                 withheld=withheld,
                 priors=priors,
+                delta_since=checkout.since,
                 # what the runner kept on, not what the config asked for: a server Codex lacks has no tools
                 codex_mcp_tools=list(getattr(runners["codex"], "mcp_tools", [])),
             )

@@ -222,6 +222,7 @@ class BriefContext:
     max_refusals: int = 5
     directions: str = ""  # the user's own `--directions`, empty when none
     comments: list[PRComment] = field(default_factory=list)  # already on the PR, by users with write access
+    delta_since: str | None = None  # `--since` took: the commit the delta review is taken from
     priors: list[Prior] = field(default_factory=list)  # pr-duet's own earlier inline comments, with their replies
     withheld: int = 0  # comments left out because their author's write access could not be checked
     codex_mcp_tools: list[str] = field(default_factory=list)  # the MCP tools Codex kept on (runners.codex.mcp_tools)
@@ -476,6 +477,21 @@ def _priors_section(ctx: BriefContext) -> str:
     )
 
 
+def _delta_section(ctx: BriefContext) -> str:
+    """Scopes a `--since` review to what changed since an earlier head. Empty for a full review."""
+    if not ctx.delta_since:
+        return ""
+    return (
+        "## Delta review\n\n"
+        f"This is a follow-up review. The scope is what changed since `{ctx.delta_since}`: `.pr-duet/delta.patch`. "
+        "`.pr-duet/diff.patch` (the whole PR) and the whole checkout are context, not scope.\n\n"
+        "A new finding must anchor on a line `delta.patch` adds. A defect elsewhere that the delta caused (an "
+        "unchanged caller it broke) anchors on the delta line that caused it and says so in `evidence`. Pr-duet "
+        "drops a finding anchored outside the delta, except one whose `repeats` names an earlier finding that is "
+        "still open.\n\n"
+    )
+
+
 def _pr_text(text: str, limit: int | None = None) -> tuple[str, bool]:
     """The title or body sanitized, and `[cut]` on its end when `_sanitize` may have removed text a reader sees."""
     clean, cut = _sanitize(text or "")
@@ -511,6 +527,7 @@ def round1_brief(ctx: BriefContext) -> str:
         directions=_directions_section(ctx),
         comments=_comments_section(ctx),
         priors=_priors_section(ctx),
+        delta=_delta_section(ctx),
         tools_note=_tools_note(ctx),
         guard_note=_guard_note(ctx),
         min_confidence=ctx.min_confidence,

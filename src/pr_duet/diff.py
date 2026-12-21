@@ -14,6 +14,12 @@ class DiffMap:
     added: dict[str, set[int]] = field(default_factory=dict)
 
 
+def intersect_added(pr: DiffMap, delta: DiffMap) -> dict[str, set[int]]:
+    """The delta lines: per file of the PR diff, the new-side lines both diffs add. A line only the delta adds came
+    in with a base merge, so it is not the PR's and not in scope; a file only the delta touches is not the PR's."""
+    return {f: lines & delta.added.get(f, set()) for f, lines in pr.added.items()}
+
+
 @dataclass(frozen=True)
 class Anchor:
     path: str

@@ -529,3 +529,61 @@ def test_prior_missing_from_both_docs_settles_open():
     st = with_priors(prior("G1"), prior("G2"))
     st.settle_priors({"claude": [ps("G1", "declined")], "codex": [ps("G1", "declined")]})
     assert st.priors["G1"].status == "declined" and st.priors["G2"].status == "open"
+
+
+def delta_state(**delta) -> ReviewState:
+    st = ReviewState(4, 0.5)
+    st.delta = {k: set(v) for k, v in delta.items()}
+    return st
+
+
+def test_outside_delta_dropped():
+    st = delta_state(**{"a.py": {5, 6}})
+    added = st.add_findings(
+        "claude", [finding("X1", line_start=5, line_end=5), finding("X2", line_start=9, line_end=9)], 1
+    )
+    assert [fs.finding.id for fs in added] == ["X1"]
+    assert st.dropped == [{"side": "claude", "round": 1, "id": "X2", "reason": "outside delta"}]
+    assert any("X2 dropped, outside delta" in line for line in st.log)
+
+
+def test_range_touching_a_delta_line_is_kept_and_other_file_dropped():
+    st = delta_state(**{"a.py": {5}})
+    added = st.add_findings(
+        "claude",
+        [finding("X1", line_start=3, line_end=6), finding("X2", file="b.py", line_start=5, line_end=5)],
+        1,
+    )
+    assert [fs.finding.id for fs in added] == ["X1"] and st.dropped[0]["id"] == "X2"
+
+
+def test_no_delta_keeps_everything():
+    st = ReviewState(4, 0.5)
+    assert st.delta is None
+    assert len(st.add_findings("claude", [finding("X1", line_start=99, line_end=99)], 1)) == 1
+
+
+def test_open_prior_repeat_outside_delta_kept():
+    st = delta_state(**{"a.py": {5}})
+    st.set_priors([prior("G1", path="a.py", line=50)])
+    st.settle_priors({"claude": [ps("G1", "open")], "codex": [ps("G1", "open")]})
+    added = st.add_findings("codex", [finding("X1", line_start=50, line_end=50, repeats="G1")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"] and st.dropped == []
+
+
+def test_repeat_of_a_fixed_prior_outside_delta_dropped():
+    st = delta_state(**{"a.py": {5}})
+    st.set_priors([prior("G1", path="a.py", line=50)])
+    st.settle_priors({"claude": [ps("G1", "fixed")], "codex": [ps("G1", "fixed")]})
+    added = st.add_findings("codex", [finding("X1", line_start=50, line_end=50, repeats="G1")], 1)
+    assert added == [] and st.dropped[0]["reason"] == "outside delta"
+
+
+def test_new_findings_round2_outside_delta_dropped():
+    st = delta_state(**{"a.py": {5}})
+    st.apply_cross(
+        "claude",
+        cross(new=[finding("X1", line_start=5, line_end=5), finding("X2", line_start=8, line_end=8)]),
+        2,
+    )
+    assert set(st.findings) == {"X1"} and st.dropped[0]["id"] == "X2" and st.dropped[0]["reason"] == "outside delta"

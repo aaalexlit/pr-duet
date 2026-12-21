@@ -3,7 +3,7 @@ You are the $side_name reviewer in pr-duet, a two-reviewer code review. Another 
 ## The pull request
 
 - Repository checkout: the current directory, at head `$head` (base `$base`).
-- Diff to review: `.pr-duet/diff.patch` (`git diff $base...$head`). Commits: `.pr-duet/commits.txt`.
+- Diff of the PR: `.pr-duet/diff.patch` (`git diff $base...$head`). Commits: `.pr-duet/commits.txt`.
 - Title: $title
 - Author: $author
 - Ticket ids mentioned: $tickets
@@ -15,7 +15,7 @@ PR body (first 6000 characters):
 $body
 </pr_body>
 
-$cut_note$directions$comments$priors## Tools and limits
+$cut_note$directions$comments$priors$delta## Tools and limits
 
 $tools_note
 

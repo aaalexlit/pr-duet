@@ -91,6 +91,16 @@ def test_round1_brief_directions():
     assert text.index("</pr_body>") < text.index("## Directions from the user") < text.index("## Tools and limits")
 
 
+def test_round1_brief_delta_section():
+    full = round1_brief(ctx())
+    assert "Delta review" not in full and ".pr-duet/delta.patch" not in full
+    since = "c" * 40
+    text = round1_brief(ctx(delta_since=since))
+    assert "## Delta review" in text and f"`{since}`" in text
+    assert "`.pr-duet/delta.patch`" in text and "outside the delta" in text
+    assert text.index("## Delta review") < text.index("## Tools and limits")
+
+
 def test_round1_tools_note_by_side_and_network():
     assert "Linear" in round1_brief(ctx(side="claude"))
     assert "no Linear access" in round1_brief(ctx(side="codex"))

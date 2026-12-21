@@ -11,6 +11,7 @@ def test_skill_frontmatter_and_rules():
     assert "never review the diff yourself" in text.lower()
     # free user text reaches the shell only here: double quotes would run its backticks and $(...)
     assert "--directions '<text>'" in text and '--directions "' not in text
+    assert "--since <sha>" in text
     assert "`### Pre-existing issues` were already at base" in text
     assert '"is closed" or "is merged"' in text
 

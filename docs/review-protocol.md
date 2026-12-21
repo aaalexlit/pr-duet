@@ -39,6 +39,17 @@ Each side returns a `pr-duet.findings.v2` document. The document's `verdict` and
 
 `pr-duet review --directions '<text>'` adds a "Directions from the user" section to the round-1 brief (`briefs._directions_section`), inside `<directions>` tags. The reviewers look hardest where the directions point, but the directions only steer attention: the review bar, the tools and the limits still hold, so a pointed-at candidate becomes a finding only if it clears the bar. Directions appear only in the round-1 brief. Later rounds resume the same session, so the model still has them, and a fresh-session fallback replays the round-1 brief (see [Session resume and fallback](#session-resume-and-fallback)).
 
+## Delta review
+
+`pr-duet review --since <sha>` narrows a follow-up review to what changed since an earlier head (`checkout.prepare(since=...)`). `since` is untrusted input: it must be exactly 40 hex characters, is checked before any git call, and reaches git only as its own argument. It must be a commit in the clone (one `git fetch origin <since>` is tried if it is not), different from the head, and an ancestor of it (`git merge-base --is-ancestor`). Then:
+
+- `.pr-duet/delta.patch` is `git diff <since> <head>` with the same pinned format as `diff.patch`, limited to the paths in the PR diff.
+- The delta lines are the new-side lines that both `delta.patch` and the PR diff (`base...head`) add (`diff.intersect_added`). Lines that came in from a merge of the base are in the first but not the second, so they are out of scope.
+- The round-1 brief adds a "Delta review" section (`briefs._delta_section`): the scope is `delta.patch`, `diff.patch` and the checkout are context, a new finding anchors on a delta line, and a defect elsewhere that the delta caused anchors on the delta line that caused it and says so in `evidence`.
+- `ReviewState.add_findings` drops a finding none of whose lines is a delta line, with the reason `outside delta` (check 4, after the checks for a declined prior). This holds for round-1 findings and round-2 `new_findings`. A finding whose `repeats` names an open prior is kept wherever it is: that is an earlier defect nobody fixed or answered.
+
+When the delta cannot be taken (not an ancestor, as after a force-push or rebase; equal to the head; unknown or unfetchable; not 40 hex) the review is a full one: a warning goes to stderr and `run.json`'s `checkout.warnings`, and no `delta.patch` is written. Falling back never fails the run. `run.json` records `scope` as `{"mode": "delta", "since": <sha>}` or `{"mode": "full", "reason": <one line>}`.
+
 ## Existing PR comments as "already raised"
 
 Comments already on the PR go into the round-1 brief as an "Already raised on the PR" section (`briefs._comments_section`), so the reviewers do not repeat them. Only comments by users with write access are included, and pr-duet's own earlier inline comments are not among them: they are carried as priors, with the replies in their threads (see [Earlier pr-duet findings](#earlier-pr-duet-findings); `run._existing_comments`; the fetching and the write-access check are in [github.md](github.md)).

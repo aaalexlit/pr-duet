@@ -116,6 +116,7 @@ The worktree is a fresh private directory from `tempfile.mkdtemp(prefix="pr-duet
 - Strips the PR's agent config; see [guards.md](guards.md).
 - Copies the `[repos."<owner>/<repo>"].link` paths from `trusted_clone` (skipped when the network is off); see [guards.md](guards.md).
 - Writes `.pr-duet/diff.patch` (base...head, with a pinned diff format so line numbers match GitHub's) and `.pr-duet/commits.txt`.
+- With `--since <sha>`, also writes `.pr-duet/delta.patch` and computes the delta lines; see [Delta review](review-protocol.md#delta-review). Without a usable `since` the review is a full one.
 
 Every git call through `checkout.git` runs with `core.hooksPath=/dev/null`; see [guards.md](guards.md).
 
@@ -134,7 +135,7 @@ The artifacts root is `--out-dir`, else `$XDG_CACHE_HOME/pr-duet`, else `~/.cach
 | `.lock` | The run lock, holding the pid of the run. |
 | `gh-*/` | The reviewers' private gh config dir with the run's token. Removed when the run ends. |
 
-`run.json` records `status` (`running`, `printed`, `skipped`, `posted`, or `aborted: <reason>`), `started`, `target`, `pr`, the effective `config`, `directions`, `pr_comments` (counts and the write check used), `checkout` (clone, worktree, removed paths, warnings), `refusals`, per-round per-side `rounds` (brief and raw paths, the parsed doc, seconds, commands, tools, session id, refused calls, model), `state`, `review`, `styles`, `log` and `post` (event, style, URL, comment count). `run._Run.save` rewrites it after the PR comments are read, after checkout, after each round, after rendering, at the final status and on any abort, so a crashed run can be inspected. `pr-duet show` prints the latest run's `review.md` and finding table.
+`run.json` records `status` (`running`, `printed`, `skipped`, `posted`, or `aborted: <reason>`), `started`, `target`, `pr`, the effective `config`, `directions`, `pr_comments` (counts and the write check used), `checkout` (clone, worktree, removed paths, warnings), `scope` (`delta` with the `since` sha, or `full` with the reason), `refusals`, per-round per-side `rounds` (brief and raw paths, the parsed doc, seconds, commands, tools, session id, refused calls, model), `state`, `review`, `styles`, `log` and `post` (event, style, URL, comment count). `run._Run.save` rewrites it after the PR comments are read, after checkout, after each round, after rendering, at the final status and on any abort, so a crashed run can be inspected. `pr-duet show` prints the latest run's `review.md` and finding table.
 
 Two locks guard a head:
 

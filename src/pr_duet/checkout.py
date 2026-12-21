@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pr_duet.config import RepoLink
+from pr_duet.diff import intersect_added, parse_new_side
 
 STRIP_PATHS = (".claude", ".codex", ".agents", ".mcp.json")
 _EXCLUDE = (".git",)  # .pr-duet is fingerprinted: its inputs exist before the first fingerprint
@@ -327,6 +328,31 @@ def commit_exists(clone: Path, sha: str) -> bool:
 # ---- worktree ---------------------------------------------------------------------
 
 
+_SHA40 = re.compile(r"[0-9a-fA-F]{40}")
+
+# The one diff format of the review: diff.patch and delta.patch both use it, so the line maps agree. See the
+# comment in prepare() for why each flag is there.
+_DIFF_FLAGS = [
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--diff-algorithm=myers",
+    "--inter-hunk-context=0",
+    "--indent-heuristic",
+    "--find-renames",
+    "--submodule=short",
+    "--ignore-submodules=none",
+    "-U3",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+]
+
+
 @dataclass
 class Checkout:
     clone: Path
@@ -337,13 +363,58 @@ class Checkout:
     commits: str
     removed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    since: str | None = None  # the commit the delta is taken from; None for a full review
+    delta_patch: str = ""  # `git diff <since> <head>`, limited to the PR diff's paths; "" for a full review
+    delta_lines: dict[str, set[int]] | None = None  # new-side lines in both patches; None: the whole diff is in scope
+    scope: dict = field(default_factory=lambda: {"mode": "full", "reason": "no --since"})
+
+
+def _delta(clone: Path, since: str, head_sha: str, patch: str, env: dict | None) -> tuple[str, str | None, str | None]:
+    """(delta patch, reason, normalized since). The reason is None when a delta was taken, and then the patch and
+    the sha are set; otherwise only the reason is. `since` is untrusted (a watcher passes what it stored): it is checked as a full hex sha before any
+    git call and goes to git only as its own argument, never through a shell. Never raises: a delta that cannot
+    be taken is a full review."""
+    if not _SHA40.fullmatch(since):
+        return "", "since is not a full 40-character hex sha", None
+    since = since.lower()
+    if since == head_sha.lower():
+        return "", "since equals head: nothing changed since it", None
+    if not commit_exists(clone, since):
+        try:
+            git(["fetch", "-q", "origin", since], cwd=clone, env=env)
+        except CheckoutError:
+            pass
+        if not commit_exists(clone, since):
+            return "", "since not found in the clone or on origin", None
+    try:
+        git(["merge-base", "--is-ancestor", since, head_sha], cwd=clone, env=env)
+    except CheckoutError:
+        return "", "since is not an ancestor of head (force-push or rebase)", None
+    paths = sorted(parse_new_side(patch).files)
+    if not paths:  # an empty pathspec would mean every path
+        return "", "the PR diff has no paths to limit the delta to", None
+    try:
+        delta = git([*_DIFF_FLAGS, since, head_sha, "--", *(f":(literal){p}" for p in paths)], cwd=clone, env=env)
+    except CheckoutError as e:
+        return "", f"the delta could not be computed ({e})", None
+    return delta, None, since
 
 
 def prepare(
-    clone: Path, worktree: Path, base_sha: str, head_sha: str, link: RepoLink | None, env: dict | None = None
+    clone: Path,
+    worktree: Path,
+    base_sha: str,
+    head_sha: str,
+    link: RepoLink | None,
+    env: dict | None = None,
+    since: str | None = None,
 ) -> Checkout:
     """`env` as for git(): in the blobless cache clone, `worktree add` and `diff` fetch the blobs they need from
-    origin as they go, so they run with the run's gh environment like the fetches do."""
+    origin as they go, so they run with the run's gh environment like the fetches do.
+
+    `since` asks for a delta review: when it is an ancestor of head, `.pr-duet/delta.patch` holds what changed
+    since it and delta_lines the new-side lines both it and the PR diff add. Otherwise the review is a full one,
+    with the reason in `scope` and a warning."""
     _create_cache_dir(worktree)
     try:
         git(["worktree", "add", "-q", "--detach", str(worktree), head_sha], cwd=clone, env=env)
@@ -382,39 +453,41 @@ def prepare(
         # core.quotePath off: a non-ASCII file name is written as it is, not as "\320\277.md", so the reviewers
         # and the line map (diff.parse_new_side) see the name a finding will use. A double quote, backslash or
         # control character still gets C-quoted; the line map decodes those.
-        patch = git(
-            [
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.suppressBlankEmpty=false",
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--diff-algorithm=myers",
-                "--inter-hunk-context=0",
-                "--indent-heuristic",
-                "--find-renames",
-                "--submodule=short",
-                "--ignore-submodules=none",
-                "-U3",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                f"{base_sha}...{head_sha}",
-            ],
-            cwd=clone,
-            env=env,
-        )
+        patch = git([*_DIFF_FLAGS, f"{base_sha}...{head_sha}"], cwd=clone, env=env)
         commits = git(["log", "--format=%h %s", f"{base_sha}..{head_sha}"], cwd=clone, env=env)
         inputs = worktree / ".pr-duet"
         inputs.mkdir()
         (inputs / "diff.patch").write_text(patch, encoding="utf-8", newline="")  # keep a bare \r as it is
         (inputs / "commits.txt").write_text(commits, encoding="utf-8")
+        scope: dict = {"mode": "full", "reason": "no --since"}
+        delta_patch, delta_lines, delta_since = "", None, None
+        if since is not None:
+            delta_patch, why, delta_since = _delta(clone, since, head_sha, patch, env)
+            if why is None:
+                (inputs / "delta.patch").write_text(delta_patch, encoding="utf-8", newline="")
+                delta_lines = intersect_added(parse_new_side(patch), parse_new_side(delta_patch))
+                scope = {"mode": "delta", "since": delta_since}
+            else:
+                delta_patch = ""
+                scope = {"mode": "full", "reason": why}
+                warnings.append(f"--since ignored, reviewing the whole diff: {why}")
     except Exception:
         remove_worktree(clone, worktree)
         raise
-    return Checkout(clone, worktree, base_sha, head_sha, patch, commits, removed, warnings)
+    return Checkout(
+        clone,
+        worktree,
+        base_sha,
+        head_sha,
+        patch,
+        commits,
+        removed,
+        warnings,
+        delta_since,
+        delta_patch,
+        delta_lines,
+        scope,
+    )
 
 
 # the directory name run.py gives a worktree: tempfile.mkdtemp(prefix=f"pr-duet-{number}-{head[:12]}-")

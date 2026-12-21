@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from pr_duet.diff import Anchor, DiffMap, anchor, parse_new_side
+from pr_duet.diff import Anchor, DiffMap, anchor, intersect_added, parse_new_side
 
 
 @pytest.fixture
@@ -97,3 +97,10 @@ def test_unknown_or_empty_file_returns_none(dm: DiffMap):
 
 def test_empty_patch():
     assert parse_new_side("") == DiffMap({}, {})
+
+
+def test_intersect_added_keeps_only_pr_lines():
+    pr = DiffMap(files={"a.py": {1, 2, 3}, "b.py": {1}}, added={"a.py": {2, 3}, "b.py": {1}})
+    delta = DiffMap(files={"a.py": {3, 4}, "c.py": {1}}, added={"a.py": {3, 4}, "c.py": {1}})
+    # 4 came in from a base merge (not in the PR diff); c.py is not in the PR diff; b.py is not in the delta
+    assert intersect_added(pr, delta) == {"a.py": {3}, "b.py": set()}
