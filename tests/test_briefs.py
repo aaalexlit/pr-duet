@@ -610,3 +610,40 @@ def test_output_contract_names_repeats_and_priors_even_without_priors():
     assert '"repeats"' in text and '"priors"' in text  # the schema block
     assert "Set `repeats` on each" in cross_brief(ctx(), 2, [], [])
     assert "Set `repeats`" not in cross_brief(ctx(), 3, [], [])
+
+
+def _priors_block(text: str) -> list[dict]:
+    block = text.split("<pr_priors>\n", 1)[1].split("\n</pr_priors>", 1)[0]
+    return [json.loads(line) for line in block.splitlines()]
+
+
+def test_a_long_first_thread_keeps_its_last_three_replies_and_later_priors():
+    replies = [
+        _c("inline", 300 + i, f"reply {i} " + "r" * 1400, author="dev", thread=30, created_at=f"2026-11-{10 + i}")
+        for i in range(12)
+    ]
+    text = round1_brief(ctx(priors=[_prior(30, replies), _prior(40)]))
+    first, second = _priors_block(text)
+    assert [r["body"].split()[1] for r in first["replies"]] == ["9", "10", "11"]
+    assert second["id"] == "G40" and "left out for length" not in text
+
+
+def test_a_prior_that_does_not_fit_is_skipped_and_later_ones_still_shown(monkeypatch):
+    import pr_duet.briefs as briefs
+
+    small, big, later = _prior(1), _prior(2, claim="c" * 1000), _prior(3)
+    monkeypatch.setattr(briefs, "COMMENTS_LIMIT", len(briefs._prior_line(small)[0]) * 2)
+    text = round1_brief(ctx(priors=[small, big, later]))
+    assert [p["id"] for p in _priors_block(text)] == ["G1", "G3"]
+    assert "1 priors were left out for length" in text
+    assert [p.id for p in briefs.shown_priors([small, big, later])] == ["G1", "G3"]
+
+
+def test_with_no_prior_fitting_the_section_still_states_the_rule_and_the_note(monkeypatch):
+    import pr_duet.briefs as briefs
+
+    monkeypatch.setattr(briefs, "COMMENTS_LIMIT", 10)
+    text = round1_brief(ctx(priors=[_prior(1), _prior(2)]))
+    section = text.split("## Earlier pr-duet findings", 1)[1]
+    assert "`declined`" in section and "2 priors were left out for length" in section
+    assert "<pr_priors>" not in text

@@ -591,36 +591,19 @@ def test_run_asks_only_for_priors_shown_under_the_cap(env):
     assert len(run_json["priors"]) == len(priors) and all(p["status"] == "open" for p in run_json["priors"])
 
 
-def test_run_with_no_prior_fitting_the_cap_asks_for_none(env):
+def test_run_with_no_prior_fitting_the_cap_asks_for_none(env, monkeypatch):
+    import pr_duet.briefs as briefs
     from pr_duet.briefs import shown_priors
 
     gh, _ = _many_priors_gh(env, n=1)
     _, _, _, priors = _existing(env, gh)
-    assert shown_priors(priors)  # one fits; now make one too big: replies past the cap
-    big = [
-        {"id": 200 + i, "user": {"login": "me"}, "path": "app.py", "line": 3, "in_reply_to_id": 100, "body": "r" * 1400}
-        for i in range(12)
-    ]
-    gh, _ = gh_for(
-        env["head"],
-        env["base"],
-        review_comments=[
-            {
-                "id": 100,
-                "user": {"login": "me"},
-                "path": "app.py",
-                "line": 3,
-                "body": "<!-- pr-duet:C1 x -->\n> **P2.** c",
-            },
-            *big,
-        ],
-        writers=["me"],
-    )
-    _, _, _, priors = _existing(env, gh)
+    assert shown_priors(priors)  # one fits; now shrink the cap below it
+    monkeypatch.setattr(briefs, "COMMENTS_LIMIT", 10)
     assert len(priors) == 1 and shown_priors(priors) == []
     runners, factory = _two_round_runners([])
     env["opts"].dry_run = True
     assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    assert "1 priors were left out for length" in runners["claude"].briefs[0]
 
 
 def _existing(env, gh):
