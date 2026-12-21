@@ -418,20 +418,32 @@ def _prior_line(p: Prior) -> tuple[str, bool]:
     return json.dumps(item, ensure_ascii=False), any_cut
 
 
+def _shown_lines(priors: list[Prior]) -> tuple[list[Prior], list[str], bool]:
+    shown: list[Prior] = []
+    lines: list[str] = []
+    size = 0
+    any_cut = False
+    for p in priors:
+        line, cut = _prior_line(p)
+        if size + len(line) > COMMENTS_LIMIT:
+            break
+        shown.append(p)
+        lines.append(line)
+        size += len(line)
+        any_cut = any_cut or cut
+    return shown, lines, any_cut
+
+
+def shown_priors(priors: list[Prior]) -> list[Prior]:
+    """The priors the round-1 brief lists, after the cap. Only these get a status from the reviewers."""
+    return _shown_lines(priors)[0]
+
+
 def _priors_section(ctx: BriefContext) -> str:
     """pr-duet's own earlier inline findings and the replies people with write access left under them, so a
     finding the author declined is not raised again. One JSON line per prior, capped like the comments; past the
     cap the rest is left out and said so. Empty without priors."""
-    lines: list[str] = []
-    size = 0
-    any_cut = False
-    for p in ctx.priors:
-        line, cut = _prior_line(p)
-        if size + len(line) > COMMENTS_LIMIT:
-            break
-        lines.append(line)
-        size += len(line)
-        any_cut = any_cut or cut
+    _, lines, any_cut = _shown_lines(ctx.priors)
     if not lines:
         return ""
     left_out = len(ctx.priors) - len(lines)

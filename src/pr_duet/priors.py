@@ -35,6 +35,7 @@ class Prior:
     replies: list[PRComment] = field(default_factory=list)
     status: str = "open"
     reply_excerpt: str = ""
+    reraised: bool = False  # another prior is a re-raise whose first line links to this one
 
 
 def parse_head(body: str) -> tuple[str, str, bool, bool]:
@@ -58,6 +59,11 @@ def parse_head(body: str) -> tuple[str, str, bool, bool]:
 def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) -> list[Prior]:
     """A prior per own inline comment, in the order given, with the replies of its thread by `created_at`."""
     out = []
+    by_id = {c.id: c for c in own_inline}
+    reraised: set[int] = set()
+    for c in own_inline:
+        first = c.body.split(RERAISE, 1)[1].splitlines()[0] if RERAISE in c.body else ""
+        reraised.update(int(m) for m in re.findall(r"discussion_r(\d+)", first) if int(m) in by_id and int(m) != c.id)
     for c in own_inline:
         level, claim, reraise, confirmed = parse_head(c.body)
         line = "file" if c.file_level else c.line if c.line is not None else "outdated"
@@ -75,6 +81,7 @@ def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) ->
                 resolved=c.resolved,
                 url=f"{pr_url}#discussion_r{c.id}",
                 replies=thread,
+                reraised=c.id in reraised,
             )
         )
     return out

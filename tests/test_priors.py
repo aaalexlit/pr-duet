@@ -95,3 +95,16 @@ def test_build_attaches_thread_replies_in_order():
     assert priors[0].url == "https://github.com/o/r/pull/7#discussion_r10"
     assert priors[1].line == "outdated" and priors[1].level == "P1" and priors[1].confirmed is False
     assert [r.id for r in priors[1].replies] == [21]
+
+
+def test_build_marks_a_prior_that_a_reraise_links_to():
+    def c(cid, body, path="a.py"):
+        return PRComment(kind="inline", id=cid, author="me", body=body, created_at="t", path=path, line=3)
+
+    url = "https://github.com/o/r/pull/7"
+    g1 = c(1, "> **P1.** Old.")
+    g2 = c(2, f"Raised again after the author declined it: {url}#discussion_r1\n\n> **P0.** Old again.")
+    other = c(3, "> **P2.** Unrelated.")
+    priors = {p.id: p for p in build([g1, g2, other], [], url)}
+    assert priors["G1"].reraised and not priors["G2"].reraised and not priors["G3"].reraised
+    assert priors["G2"].reraise

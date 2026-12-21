@@ -21,7 +21,15 @@ from typing import Callable, Iterator, Mapping, TextIO, TypeVar
 
 from pr_duet import checkout as co
 from pr_duet import forge
-from pr_duet.briefs import BriefContext, correction_brief, cross_brief, round1_brief, standards_present, ticket_ids
+from pr_duet.briefs import (
+    BriefContext,
+    correction_brief,
+    cross_brief,
+    round1_brief,
+    shown_priors,
+    standards_present,
+    ticket_ids,
+)
 from pr_duet.config import AIRGAP_ALLOWED_TOOLS, AIRGAP_DISALLOWED_TOOLS, STYLES, Config, gh_user_for, repo_link_for
 from pr_duet.diff import parse_new_side
 from pr_duet.hook import CLAUDE_CHILD_AGENT_TOOLS, codex_config, mcp_allowed
@@ -738,7 +746,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                     run.data["rounds"][str(round_no)][side]["resume_failed"] = resume_failed
                 return doc
 
-            prior_ids = frozenset(p.id for p in priors)
+            prior_ids = frozenset(p.id for p in shown_priors(priors))
 
             def parse_findings_for(side):
                 return lambda raw: parse_findings(_require(raw), side, prior_ids=prior_ids)
@@ -795,9 +803,11 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                     vids = {fs.finding.id for fs in inputs[side].to_judge}
                     rids = {fs.finding.id for fs in inputs[side].to_answer}
                     mine = {fid for fid, fs in state.findings.items() if fs.side == side}
-                    parse = (lambda s, v, r, o: lambda raw: parse_cross(_require(raw), s, v, r, own_ids=o, prior_ids=prior_ids))(
-                        side, vids, rids, mine
-                    )
+                    parse = (
+                        lambda s, v, r, o: (
+                            lambda raw: parse_cross(_require(raw), s, v, r, own_ids=o, prior_ids=prior_ids)
+                        )
+                    )(side, vids, rids, mine)
                     jobs[side] = partial(call, side, round_no, brief, CROSS_SCHEMA, CROSS_SCHEMA_NAME, parse)
                 cross_docs = sides(jobs, before)
                 _tripwire(before, co.fingerprint_after(worktree, before))

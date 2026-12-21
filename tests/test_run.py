@@ -526,7 +526,14 @@ def test_run_settles_priors_before_adding_findings(env):
         env["base"],
         review_comments=[
             {"id": 11, "user": {"login": "me"}, "path": "app.py", "line": 3, "body": "<!-- pr-duet:C1 x -->Old"},
-            {"id": 12, "user": {"login": "lead"}, "path": "app.py", "line": 3, "in_reply_to_id": 11, "body": "By design."},
+            {
+                "id": 12,
+                "user": {"login": "lead"},
+                "path": "app.py",
+                "line": 3,
+                "in_reply_to_id": 11,
+                "body": "By design.",
+            },
         ],
         writers=["lead", "me"],
     )
@@ -547,10 +554,73 @@ def test_run_settles_priors_before_adding_findings(env):
     run_json = json.loads((run_dir_of(env) / "run.json").read_text())
     assert run_json["state"]["dropped"] == [{"side": "codex", "round": 1, "id": "X1", "reason": "declined by author"}]
     assert "X1" not in run_json["state"]["findings"]
-    assert [(p["id"], p["status"], p["reply_excerpt"]) for p in run_json["priors"]] == [("G11", "declined", "By design.")]
+    assert [(p["id"], p["status"], p["reply_excerpt"]) for p in run_json["priors"]] == [
+        ("G11", "declined", "By design.")
+    ]
     assert run_json["state"]["priors"] == run_json["priors"]
     review_md = (run_dir_of(env) / "review.md").read_text()
     assert "X1 claim" not in review_md and "C1 claim" in review_md
+
+
+def _many_priors_gh(env, n=12, claim=1400):
+    comments = [
+        {
+            "id": 100 + i,
+            "user": {"login": "me"},
+            "path": "app.py",
+            "line": 3,
+            "body": f"<!-- pr-duet:C{i} x -->\n> **P2.** {'c' * claim}",
+        }
+        for i in range(n)
+    ]
+    return gh_for(env["head"], env["base"], review_comments=comments, writers=["me"])
+
+
+def test_run_asks_only_for_priors_shown_under_the_cap(env):
+    from pr_duet.briefs import shown_priors
+
+    gh, _ = _many_priors_gh(env)
+    _, _, _, priors = _existing(env, gh)
+    shown = shown_priors(priors)
+    assert 0 < len(shown) < len(priors)
+    statuses = [prior_status(p.id) for p in shown]
+    runners, factory = _two_round_runners(statuses)
+    env["opts"].dry_run = True
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    run_json = json.loads((run_dir_of(env) / "run.json").read_text())
+    assert len(run_json["priors"]) == len(priors) and all(p["status"] == "open" for p in run_json["priors"])
+
+
+def test_run_with_no_prior_fitting_the_cap_asks_for_none(env):
+    from pr_duet.briefs import shown_priors
+
+    gh, _ = _many_priors_gh(env, n=1)
+    _, _, _, priors = _existing(env, gh)
+    assert shown_priors(priors)  # one fits; now make one too big: replies past the cap
+    big = [
+        {"id": 200 + i, "user": {"login": "me"}, "path": "app.py", "line": 3, "in_reply_to_id": 100, "body": "r" * 1400}
+        for i in range(12)
+    ]
+    gh, _ = gh_for(
+        env["head"],
+        env["base"],
+        review_comments=[
+            {
+                "id": 100,
+                "user": {"login": "me"},
+                "path": "app.py",
+                "line": 3,
+                "body": "<!-- pr-duet:C1 x -->\n> **P2.** c",
+            },
+            *big,
+        ],
+        writers=["me"],
+    )
+    _, _, _, priors = _existing(env, gh)
+    assert len(priors) == 1 and shown_priors(priors) == []
+    runners, factory = _two_round_runners([])
+    env["opts"].dry_run = True
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
 
 
 def _existing(env, gh):

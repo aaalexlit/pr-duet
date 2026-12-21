@@ -384,9 +384,7 @@ def test_either_side_declined_wins():
 
 def test_fixed_needs_both_sides():
     st = with_priors(prior(), prior("G2"))
-    st.settle_priors(
-        {"claude": [ps("G1", "fixed"), ps("G2", "fixed")], "codex": [ps("G1", "fixed"), ps("G2", "open")]}
-    )
+    st.settle_priors({"claude": [ps("G1", "fixed"), ps("G2", "fixed")], "codex": [ps("G1", "fixed"), ps("G2", "open")]})
     assert st.priors["G1"].status == "fixed" and st.priors["G2"].status == "open"
 
 
@@ -500,4 +498,34 @@ def test_to_dict_has_priors_and_dropped_reason():
     st = declined_state()
     st.add_findings("codex", [finding("X1", severity="non-blocking", repeats="G1")], 1)
     d = st.to_dict()
-    assert d["priors"][0]["id"] == "G1" and d["priors"][0]["status"] == "declined" and d["dropped"][0]["reason"] == "declined by author"
+    assert (
+        d["priors"][0]["id"] == "G1"
+        and d["priors"][0]["status"] == "declined"
+        and d["dropped"][0]["reason"] == "declined by author"
+    )
+
+
+def test_downgraded_p0_repeat_of_declined_not_posted():
+    st = declined_state()
+    st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    st.end_round(1)
+    st.apply_cross("claude", cross([verdict("X1", "downgrade", severity="non-blocking")]), 2)
+    st.apply_cross("codex", cross(side_responses=[response("X1", "accept_downgrade")]), 3)
+    assert st.findings["X1"].status == "agreed" and st.findings["X1"].level == "P2"
+    assert st.posted() == []
+
+
+def test_p0_repeat_of_an_already_reraised_prior_is_dropped():
+    st = with_priors(prior("G1"), prior("G2", reraise=True))
+    st.priors["G1"].reraised = True
+    st.settle_priors(
+        {"claude": [ps("G1", "declined"), ps("G2", "open")], "codex": [ps("G1", "open"), ps("G2", "open")]}
+    )
+    added = st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    assert added == [] and st.dropped[0]["reason"] == "declined by author"
+
+
+def test_prior_missing_from_both_docs_settles_open():
+    st = with_priors(prior("G1"), prior("G2"))
+    st.settle_priors({"claude": [ps("G1", "declined")], "codex": [ps("G1", "declined")]})
+    assert st.priors["G1"].status == "declined" and st.priors["G2"].status == "open"
