@@ -457,7 +457,7 @@ def test_blocking_only_drops_p2_and_unconfirmed():
     assert "| disputed | 0 |" in out.body and "b.py" not in out.body
     lines = out.body.splitlines()
     i = lines.index(BLOCKING_FULL)
-    assert lines[i + 1] == "" and lines[i + 2] == "1 non-blocking suggestions were not posted."
+    assert lines[i + 1] == "" and lines[i + 2] == "1 non-blocking suggestion was not posted."
     assert [c["path"] for c in out.comments] == ["a.py"]
 
 
@@ -468,6 +468,21 @@ def test_blocking_only_with_none_blocking_is_note():
         f"No blocking findings at `{HEAD[:7]}`. 2 non-blocking suggestions were not posted."
     ]
     assert out.comments == []
+
+
+def test_blocking_only_note_is_singular_for_one():
+    st = agreed_state([finding("C1", severity="non-blocking")])
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 1), blocking_only=True)
+    assert out.body.splitlines()[1:] == [
+        f"No blocking findings at `{HEAD[:7]}`. 1 non-blocking suggestion was not posted."
+    ]
+    two = agreed_state([finding("C1"), finding("C2", start=4, end=4, severity="non-blocking")])
+    two.add_findings("codex", [finding("X3", start=4, end=4, severity="non-blocking")], 1)
+    two.findings["X3"].status, two.findings["X3"].awaiting = "agreed", "none"
+    assert (
+        "2 non-blocking suggestions were not posted."
+        in render_review(two, diffmap(), RenderMeta(HEAD, 1), blocking_only=True).body
+    )
 
 
 def test_marker_kept_in_every_variant():

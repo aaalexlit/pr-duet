@@ -132,10 +132,14 @@ def _still_open(state: ReviewState, fs: FindingState) -> str:
     return p.url if p is not None and p.status == "open" and not fs.pre_existing else ""
 
 
+def _not_posted(omitted: int) -> str:
+    return f"{omitted} non-blocking {'suggestion was' if omitted == 1 else 'suggestions were'} not posted."
+
+
 def _clean_note(state: ReviewState, meta: RenderMeta, omitted: int) -> str:
     sha = f"`{meta.head[:7]}`"
     if omitted:
-        return f"No blocking findings at {sha}. {omitted} non-blocking suggestions were not posted."
+        return f"No blocking findings at {sha}. {_not_posted(omitted)}"
     note = f"pr-duet found no issues at {sha}"
     if meta.since:
         note += f" (changes since `{meta.since[:7]}`)"
@@ -218,7 +222,7 @@ def render_review(
     ]
     lines += ["", BLOCKING_LINE.format(word="unconfirmed" if facts else "disputed")]
     if omitted:
-        lines += ["", f"{omitted} non-blocking suggestions were not posted."]
+        lines += ["", _not_posted(omitted)]
     if still_open:
         lines += ["", "### Still open from earlier reviews", ""]
         lines += [f"- {fs.level} {_safe(_one_line(fs.finding.claim))} \u2014 earlier: {url}" for fs, url in still_open]

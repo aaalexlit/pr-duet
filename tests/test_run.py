@@ -2139,7 +2139,7 @@ def test_post_blocking_only_posts_variant(env, capsys):
     assert post(post_opts(env, blocking_only=True), env["cfg"], gh=gh) == EXIT_OK
     posted = ghrun.posted()[0]
     assert "X1 claim" not in posted["body"] and "| P2 | 0 |" in posted["body"]
-    assert "1 non-blocking suggestions were not posted." in posted["body"]
+    assert "1 non-blocking suggestion was not posted." in posted["body"]
     assert [c["line"] for c in posted["comments"]] == [1]
     data = json.loads((run_dir_of(env) / "dry-run.json").read_text())
     assert data["post"]["blocking_only"] is True
