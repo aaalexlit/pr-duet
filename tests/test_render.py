@@ -377,7 +377,10 @@ def test_clean_body_is_short_note():
     st.end_round(1)
     for style in ("full", "facts"):
         out = render_review(st, DiffMap(), RenderMeta(HEAD, 1), style=style)
-        assert out.body == f"<!-- pr-duet head={HEAD} rounds=1 agreed=0 disputed=0 -->\npr-duet found no issues at `{HEAD[:7]}`.\n"
+        assert (
+            out.body
+            == f"<!-- pr-duet head={HEAD} rounds=1 agreed=0 disputed=0 -->\npr-duet found no issues at `{HEAD[:7]}`.\n"
+        )
         assert "| Level |" not in out.body and BLOCKING_FULL not in out.body
 
 
@@ -437,7 +440,9 @@ def test_reraise_round_trips_through_priors_build():
     st = reraise_finding_state()
     for style in ("facts", "full"):
         body = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style).comments[0]["body"]
-        old = PRComment(kind="inline", id=5, author="me", body="> **P1.** old claim", created_at="t", path="a.py", line=3)
+        old = PRComment(
+            kind="inline", id=5, author="me", body="> **P1.** old claim", created_at="t", path="a.py", line=3
+        )
         new = PRComment(kind="inline", id=6, author="me", body=body, created_at="t", path="a.py", line=3)
         priors = {p.id: p for p in build([old, new], [], PR_URL)}
         assert priors["G5"].reraised and not priors["G5"].reraise
