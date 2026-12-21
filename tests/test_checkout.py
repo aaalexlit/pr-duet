@@ -719,3 +719,21 @@ def test_prepare_since_fetches_a_sha_the_clone_lacks(remote_and_clone, tmp_path:
     assert commit_exists(clone, side)
     _assert_full(co, wt, "not an ancestor")
     remove_worktree(clone, wt)
+
+
+def test_prepare_since_survives_an_oserror_from_the_delta_diff(merged, tmp_path: Path, monkeypatch):
+    import pr_duet.checkout as ck
+
+    repo, base, h1, head = merged
+    real = ck.git
+
+    def flaky(args, cwd=None, env=None):
+        if "diff" in args and h1 in args:
+            raise OSError(7, "Argument list too long")
+        return real(args, cwd=cwd, env=env)
+
+    monkeypatch.setattr(ck, "git", flaky)
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=h1)
+    _assert_full(co, wt, "delta diff failed: OSError")
+    remove_worktree(repo, wt)

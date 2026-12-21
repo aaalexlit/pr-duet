@@ -124,6 +124,8 @@ class ReviewState:
         p = self.priors.get(f.repeats) if f.repeats else None
         if p is not None and p.status == "open":
             return False
+        if level_of(f) == "P0":  # a P0 is never hidden by the scope: a delta that only deletes has no lines to anchor
+            return False
         return not any(f.line_start <= n <= f.line_end for n in self.delta.get(f.file, ()))
 
     # ---- adding findings -------------------------------------------------

@@ -587,3 +587,17 @@ def test_new_findings_round2_outside_delta_dropped():
         2,
     )
     assert set(st.findings) == {"X1"} and st.dropped[0]["id"] == "X2" and st.dropped[0]["reason"] == "outside delta"
+
+
+def test_p0_outside_delta_kept_and_p1_dropped():
+    st = delta_state(**{"a.py": {5}})
+    added = st.add_findings(
+        "claude",
+        [
+            finding("X1", axis="security", line_start=9, line_end=9),
+            finding("X2", axis="correctness", line_start=9, line_end=9),
+        ],
+        1,
+    )
+    assert [fs.finding.id for fs in added] == ["X1"]
+    assert st.dropped == [{"side": "claude", "round": 1, "id": "X2", "reason": "outside delta"}]

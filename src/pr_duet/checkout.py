@@ -371,12 +371,20 @@ class Checkout:
 
 def _delta(clone: Path, since: str, head_sha: str, patch: str, env: dict | None) -> tuple[str, str | None, str | None]:
     """(delta patch, reason, normalized since). The reason is None when a delta was taken, and then the patch and
-    the sha are set; otherwise only the reason is. `since` is untrusted (a watcher passes what it stored): it is checked as a full hex sha before any
-    git call and goes to git only as its own argument, never through a shell. Never raises: a delta that cannot
-    be taken is a full review."""
+    the sha are set; otherwise only the reason is. `since` is untrusted (a watcher passes what it stored): it is
+    checked as a full hex sha before any git call and goes to git only as its own argument, never through a
+    shell. Never raises: a delta that cannot be taken, for whatever reason, is a full review."""
     if not _SHA40.fullmatch(since):
         return "", "since is not a full 40-character hex sha", None
-    since = since.lower()
+    try:
+        return _delta_checked(clone, since.lower(), head_sha, patch, env)
+    except Exception as e:  # an OSError from git (argv too long) is not a CheckoutError, and must not fail the run
+        return "", f"delta diff failed: {type(e).__name__}", None
+
+
+def _delta_checked(
+    clone: Path, since: str, head_sha: str, patch: str, env: dict | None
+) -> tuple[str, str | None, str | None]:
     if since == head_sha.lower():
         return "", "since equals head: nothing changed since it", None
     if not commit_exists(clone, since):
@@ -395,8 +403,8 @@ def _delta(clone: Path, since: str, head_sha: str, patch: str, env: dict | None)
         return "", "the PR diff has no paths to limit the delta to", None
     try:
         delta = git([*_DIFF_FLAGS, since, head_sha, "--", *(f":(literal){p}" for p in paths)], cwd=clone, env=env)
-    except CheckoutError as e:
-        return "", f"the delta could not be computed ({e})", None
+    except CheckoutError:
+        return "", "the delta diff failed", None
     return delta, None, since
 
 
