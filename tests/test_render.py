@@ -1,4 +1,6 @@
 from pr_duet.diff import DiffMap
+from pr_duet.forge import PRComment
+from pr_duet.priors import Prior, build
 from pr_duet.protocol import CrossDoc, Finding, Response, Verdict
 from pr_duet.render import ALERT, Rendered, RenderMeta, render_comment, render_review
 from pr_duet.state import ReviewState
@@ -160,9 +162,11 @@ def test_render_review_one_round_singular_and_empty():
     st.add_findings("codex", [], 1)
     st.end_round(1)
     out = render_review(st, DiffMap(), RenderMeta(HEAD, 1, "", ""))
-    assert "1 round." in out.body
     assert out.comments == [] and out.in_body == []
-    assert "No findings survived the review." in out.body
+    assert out.body.splitlines()[1] == f"pr-duet found no issues at `{HEAD[:7]}`."
+    one = build_state()
+    one.round = 1
+    assert "1 round." in render_review(one, diffmap(), RenderMeta(HEAD, 1, "", "")).body
 
 
 PROVENANCE = (
@@ -217,7 +221,7 @@ def test_facts_review_body():
     empty.add_findings("claude", [], 1)
     empty.add_findings("codex", [], 1)
     empty.end_round(1)
-    assert "No findings." in render_review(empty, DiffMap(), RenderMeta(HEAD, 1), style="facts").body
+    assert "pr-duet found no issues" in render_review(empty, DiffMap(), RenderMeta(HEAD, 1), style="facts").body
 
 
 def pre_existing_state() -> ReviewState:
@@ -318,3 +322,181 @@ def test_unbalanced_fence_is_closed():
     text = render_comment(st.findings["C1"])
     assert text.count("```") == 2
     assert text.rstrip().endswith("Suggested: Do this.")
+
+
+# ---- review convergence: blocking line, clean note, still open, re-raise --------------------------------------
+
+PR_URL = "https://github.com/o/r/pull/7"
+BLOCKING_FULL = "Only agreed P0 and P1 findings block merging. P2 and disputed findings are suggestions."
+BLOCKING_FACTS = "Only agreed P0 and P1 findings block merging. P2 and unconfirmed findings are suggestions."
+
+
+def mk_prior(cid, status, path="a.py", line=3, reraise=False) -> Prior:
+    return Prior(
+        id=f"G{cid}",
+        comment_id=cid,
+        path=path,
+        line=line,
+        level="P1",
+        claim="old claim",
+        reraise=reraise,
+        confirmed=True,
+        resolved=None,
+        url=f"{PR_URL}#discussion_r{cid}",
+        status=status,
+    )
+
+
+def agreed_state(findings, priors=(), delta=None) -> ReviewState:
+    """Findings by C<n> id, each agreed at once (a repeat of a declined prior only if the test says so)."""
+    st = ReviewState(4, 0.5)
+    st.set_priors(list(priors))
+    st.add_findings("claude", findings, 1)
+    for fs in st.findings.values():
+        fs.status, fs.awaiting = "agreed", "none"
+    st.end_round(1)
+    return st
+
+
+def test_blocking_line_under_list_facts():
+    out = render_review(build_state(), diffmap(), RenderMeta(HEAD, 4), style="facts")
+    lines = out.body.splitlines()
+    i = lines.index(BLOCKING_FACTS)
+    assert lines[i - 1] == "" and lines[i - 2].startswith("- P2 `b.py:7`")
+
+
+def test_blocking_line_under_list_full():
+    out = render_review(build_state(), diffmap(), RenderMeta(HEAD, 4))
+    lines = out.body.splitlines()
+    i = lines.index(BLOCKING_FULL)
+    assert lines[i - 1] == "" and lines[i - 2].startswith("- P2 `b.py:7`")
+
+
+def test_clean_body_is_short_note():
+    st = ReviewState(4, 0.5)
+    st.end_round(1)
+    for style in ("full", "facts"):
+        out = render_review(st, DiffMap(), RenderMeta(HEAD, 1), style=style)
+        assert out.body == f"<!-- pr-duet head={HEAD} rounds=1 agreed=0 disputed=0 -->\npr-duet found no issues at `{HEAD[:7]}`.\n"
+        assert "| Level |" not in out.body and BLOCKING_FULL not in out.body
+
+
+def test_clean_note_delta_and_priors_summary():
+    st = ReviewState(4, 0.5)
+    st.set_priors([mk_prior(1, "fixed"), mk_prior(2, "declined"), mk_prior(3, "declined"), mk_prior(4, "open")])
+    st.end_round(1)
+    body = render_review(st, DiffMap(), RenderMeta(HEAD, 1, since="abcdef0123456789")).body
+    assert body.splitlines()[1] == (
+        f"pr-duet found no issues at `{HEAD[:7]}` (changes since `abcdef0`). "
+        "Earlier findings: 1 fixed, 2 declined by the author."
+    )
+    only_open = ReviewState(4, 0.5)
+    only_open.set_priors([mk_prior(4, "open")])
+    only_open.end_round(1)
+    assert "Earlier findings" not in render_review(only_open, DiffMap(), RenderMeta(HEAD, 1)).body
+
+
+def test_still_open_section_not_inline():
+    st = agreed_state(
+        [
+            finding("C1", claim="Fresh."),
+            finding("C2", start=4, end=4, severity="non-blocking", claim="Old one.", origin="introduced"),
+        ],
+        [mk_prior(9, "open", line=4)],
+    )
+    st.findings["C2"].finding.repeats = "G9"
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 1))
+    assert [c["body"].count("Fresh.") for c in out.comments] == [1]  # one inline comment, for C1
+    assert "### Still open from earlier reviews" in out.body
+    assert f"- P2 Old one. \u2014 earlier: {PR_URL}#discussion_r9" in out.body
+    assert "| P2 | 1 |" in out.body and "| P1 | 1 |" in out.body  # counted at their level
+    assert out.in_body == []
+
+
+def reraise_finding_state() -> ReviewState:
+    st = ReviewState(4, 0.5)
+    st.set_priors([mk_prior(5, "declined")])
+    f = finding("C1", axis="security", claim="Injection again.")
+    f.repeats = "G5"
+    st.add_findings("claude", [f], 1)
+    st.findings["C1"].status, st.findings["C1"].awaiting = "agreed", "none"
+    st.end_round(1)
+    return st
+
+
+def test_p0_reraise_first_line():
+    st = reraise_finding_state()
+    line = f"Raised again after the author declined it: {PR_URL}#discussion_r5"
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style="facts")
+    assert out.comments[0]["body"].splitlines()[0] == line
+    full = render_review(st, diffmap(), RenderMeta(HEAD, 1)).comments[0]["body"].splitlines()
+    assert full[0].startswith("<!-- pr-duet:C1") and full[1] == line  # the marker stays first: run._marked needs it
+
+
+def test_reraise_round_trips_through_priors_build():
+    st = reraise_finding_state()
+    for style in ("facts", "full"):
+        body = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style).comments[0]["body"]
+        old = PRComment(kind="inline", id=5, author="me", body="> **P1.** old claim", created_at="t", path="a.py", line=3)
+        new = PRComment(kind="inline", id=6, author="me", body=body, created_at="t", path="a.py", line=3)
+        priors = {p.id: p for p in build([old, new], [], PR_URL)}
+        assert priors["G5"].reraised and not priors["G5"].reraise
+        assert priors["G6"].reraise and not priors["G6"].reraised
+        assert (priors["G6"].level, priors["G6"].claim) == ("P0", "Injection again.")
+
+
+def test_blocking_only_drops_p2_and_unconfirmed():
+    st = build_state()  # C1 agreed P0, X1 merged, X2 agreed P1 (outside the diff), C2 disputed P2
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 4), blocking_only=True)
+    assert "| P0 | 1 |" in out.body and "| P1 | 1 |" in out.body and "| P2 | 0 |" in out.body
+    assert "| disputed | 0 |" in out.body and "b.py" not in out.body
+    lines = out.body.splitlines()
+    i = lines.index(BLOCKING_FULL)
+    assert lines[i + 1] == "" and lines[i + 2] == "1 non-blocking suggestions were not posted."
+    assert [c["path"] for c in out.comments] == ["a.py"]
+
+
+def test_blocking_only_with_none_blocking_is_note():
+    st = agreed_state([finding("C1", severity="non-blocking"), finding("C2", start=4, end=4, severity="non-blocking")])
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 1), blocking_only=True)
+    assert out.body.splitlines()[1:] == [
+        f"No blocking findings at `{HEAD[:7]}`. 2 non-blocking suggestions were not posted."
+    ]
+    assert out.comments == []
+
+
+def test_marker_kept_in_every_variant():
+    clean = ReviewState(4, 0.5)
+    clean.end_round(1)
+    variants = [
+        render_review(build_state(), diffmap(), RenderMeta(HEAD, 4), style=s, blocking_only=b)
+        for s in ("full", "facts")
+        for b in (False, True)
+    ]
+    variants += [render_review(clean, DiffMap(), RenderMeta(HEAD, 1), style=s) for s in ("full", "facts")]
+    for out in variants:
+        assert out.body.startswith("<!-- pr-duet head=")
+
+
+def held_back_state() -> ReviewState:
+    st = ReviewState(4, 0.5)
+    st.set_priors([mk_prior(5, "declined")])
+    f = finding("C1", axis="security")
+    f.repeats = "G5"
+    st.add_findings("claude", [f], 1)
+    st.findings["C1"].status, st.findings["C1"].awaiting = "disputed", "none"
+    st.end_round(1)
+    return st
+
+
+def test_counts_and_table_leave_out_a_held_back_repeat():
+    st = held_back_state()
+    assert st.posted() == [] and st.counts()["disputed"] == 0
+    body = render_review(st, diffmap(), RenderMeta(HEAD, 1)).body
+    assert "disputed=0" in body and "| level" not in body.lower()
+
+
+def test_suggest_event_ignores_a_held_back_repeat():
+    from pr_duet.run import suggest_event
+
+    assert suggest_event(held_back_state()) == "approve"

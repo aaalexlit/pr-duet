@@ -327,6 +327,8 @@ class ReviewState:
     def counts(self) -> dict[str, int]:
         c = {s: 0 for s in ("agreed", "disputed", "merged", "withdrawn", "open", "pending")}
         for fs in self.findings.values():
+            if fs.status in ("agreed", "disputed") and self._held_back(fs):
+                continue  # counted only what posted() lists
             c[fs.status] += 1
         c["found_claude"] = sum(1 for fs in self.findings.values() if fs.side == "claude")
         c["found_codex"] = sum(1 for fs in self.findings.values() if fs.side == "codex")

@@ -62,7 +62,8 @@ def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) ->
     by_id = {c.id: c for c in own_inline}
     reraised: set[int] = set()
     for c in own_inline:
-        first = c.body.split(RERAISE, 1)[1].splitlines()[0] if RERAISE in c.body else ""
+        rest = c.body.split(RERAISE, 1)[1] if RERAISE in c.body else ""
+        first = (rest.splitlines() or [""])[0]  # a body may end exactly at the marker
         reraised.update(int(m) for m in re.findall(r"discussion_r(\d+)", first) if int(m) in by_id and int(m) != c.id)
     for c in own_inline:
         level, claim, reraise, confirmed = parse_head(c.body)

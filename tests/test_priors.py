@@ -108,3 +108,9 @@ def test_build_marks_a_prior_that_a_reraise_links_to():
     priors = {p.id: p for p in build([g1, g2, other], [], url)}
     assert priors["G1"].reraised and not priors["G2"].reraised and not priors["G3"].reraised
     assert priors["G2"].reraise
+
+
+def test_build_survives_a_body_that_ends_at_the_reraise_marker():
+    body = "> **P0.** x\nRaised again after the author declined it"
+    c = PRComment(kind="inline", id=1, author="me", body=body, created_at="t", path="a.py", line=3)
+    assert [p.reraise for p in build([c], [], "https://github.com/o/r/pull/7")] == [True]

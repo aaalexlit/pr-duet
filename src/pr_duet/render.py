@@ -6,12 +6,14 @@ from dataclasses import dataclass, field
 
 from pr_duet.diff import DiffMap, anchor
 from pr_duet.forge import marker
+from pr_duet.priors import RERAISE
 from pr_duet.state import FindingState, ReviewState
 
 ALERT = {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
 NAME = {"claude": "Claude", "codex": "Codex"}
 # Styles (config.STYLES): full says who found each finding, who judged it, the debate, the run's models and
 # rounds; facts gives the findings alone, with nothing visible that says how they were reached.
+BLOCKING_LINE = "Only agreed P0 and P1 findings block merging. P2 and {word} findings are suggestions."
 PRE_EXISTING_NOTE = (
     "Already present at the base commit, on code this PR touches. This PR did not introduce them and they do not "
     "count against it."
@@ -24,6 +26,7 @@ class RenderMeta:
     rounds: int
     claude_model: str = ""
     codex_model: str = ""
+    since: str | None = None  # the delta base, when the review covered only what changed since it
 
 
 @dataclass
@@ -50,16 +53,25 @@ def _safe(text: str) -> str:
     return text.replace("<!--", "<!- -").replace("-->", "- ->")
 
 
-def render_comment(fs: FindingState, note: str = "", style: str = "full") -> str:
+def _reraise_line(url: str) -> str:
+    # priors.build finds this line by RERAISE and the `discussion_r<id>` link after it
+    return f"{RERAISE}: {url}"
+
+
+def render_comment(fs: FindingState, note: str = "", style: str = "full", reraise_url: str = "") -> str:
+    """`reraise_url` is the declined prior this P0 repeats: its link goes on the first line (after the marker)."""
     if style == "facts":
-        return _facts_comment(fs, note)
+        return _facts_comment(fs, note, reraise_url)
     f = fs.finding
     level = fs.level
     owner, judge = NAME[fs.side], NAME[fs.judge]
     claim = _safe(_one_line(f.claim))
     origin = " origin=pre-existing" if fs.pre_existing else ""
     tag = f"{level}, pre-existing" if fs.pre_existing else level
-    lines = [f"<!-- pr-duet:{f.id} status={fs.status} level={level}{origin} -->", f"> [!{ALERT[level]}]"]
+    lines = [f"<!-- pr-duet:{f.id} status={fs.status} level={level}{origin} -->"]  # run._marked needs it first
+    if reraise_url:
+        lines.append(_reraise_line(reraise_url))
+    lines.append(f"> [!{ALERT[level]}]")
     if fs.status == "agreed":
         finder = "found by both" if fs.found_by_both else f"found by {owner}"
         lines.append(f"> **{tag}, agreed by both reviewers** ({finder}, confirmed by {judge}). {claim}")
@@ -87,14 +99,15 @@ def render_comment(fs: FindingState, note: str = "", style: str = "full") -> str
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _facts_comment(fs: FindingState, note: str) -> str:
+def _facts_comment(fs: FindingState, note: str, reraise_url: str = "") -> str:
     """The claim, its evidence and the fix. A disputed finding is marked unconfirmed, without the debate."""
     f = fs.finding
     level = fs.level
     claim = _safe(_one_line(f.claim))
     tag = f"{level}, pre-existing" if fs.pre_existing else level
     tag = tag if fs.status == "agreed" else f"{tag}, unconfirmed"
-    lines = [f"> [!{ALERT[level]}]", f"> **{tag}.** {claim}"]
+    lines = [_reraise_line(reraise_url)] if reraise_url else []
+    lines += [f"> [!{ALERT[level]}]", f"> **{tag}.** {claim}"]
     if note:
         note = _one_line(note)
         lines.append(f"> _{note[:1].upper()}{note[1:]}._")
@@ -107,8 +120,47 @@ def _facts_comment(fs: FindingState, note: str) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_review(state: ReviewState, dm: DiffMap, meta: RenderMeta, style: str = "full") -> Rendered:
+def _reraise_url(state: ReviewState, fs: FindingState) -> str:
+    """The declined prior a P0 finding repeats, or "" for any other finding."""
+    p = state.priors.get(fs.finding.repeats) if fs.finding.repeats else None
+    return p.url if p is not None and p.status == "declined" and fs.level == "P0" else ""
+
+
+def _still_open(state: ReviewState, fs: FindingState) -> str:
+    """The url of the open prior an introduced finding repeats: an earlier defect nobody fixed or answered."""
+    p = state.priors.get(fs.finding.repeats) if fs.finding.repeats else None
+    return p.url if p is not None and p.status == "open" and not fs.pre_existing else ""
+
+
+def _clean_note(state: ReviewState, meta: RenderMeta, omitted: int) -> str:
+    sha = f"`{meta.head[:7]}`"
+    if omitted:
+        return f"No blocking findings at {sha}. {omitted} non-blocking suggestions were not posted."
+    note = f"pr-duet found no issues at {sha}"
+    if meta.since:
+        note += f" (changes since `{meta.since[:7]}`)"
+    note += "."
+    fixed = sum(1 for p in state.priors.values() if p.status == "fixed")
+    declined = sum(1 for p in state.priors.values() if p.status == "declined")
+    if fixed or declined:
+        note += f" Earlier findings: {fixed} fixed, {declined} declined by the author."
+    return note
+
+
+def render_review(
+    state: ReviewState, dm: DiffMap, meta: RenderMeta, style: str = "full", blocking_only: bool = False
+) -> Rendered:
     posted = state.posted()
+    omitted = 0
+    if blocking_only:  # a review that only says what blocks: agreed, introduced P0 and P1
+        keep = [fs for fs in posted if fs.status == "agreed" and not fs.pre_existing and fs.level in ("P0", "P1")]
+        omitted = len(posted) - len(keep)
+        posted = keep
+    n_agreed = sum(1 for fs in posted if fs.status == "agreed")
+    n_disputed = len(posted) - n_agreed
+    head_marker = marker(meta.head, meta.rounds, n_agreed, n_disputed)
+    if not posted:
+        return Rendered(f"{head_marker}\n{_clean_note(state, meta, omitted)}\n")
     counts = state.counts()
     introduced = [fs for fs in posted if not fs.pre_existing]
     pre_existing = [fs for fs in posted if fs.pre_existing]
@@ -118,12 +170,18 @@ def render_review(state: ReviewState, dm: DiffMap, meta: RenderMeta, style: str 
         by_level[fs.level] += 1
     comments: list[dict] = []
     in_body: list[FindingState] = []
+    still_open: list[tuple[FindingState, str]] = []
     for fs in introduced:
+        url = _still_open(state, fs)
+        if url:  # already raised and unanswered: listed once in the body, not commented on again
+            still_open.append((fs, url))
+            continue
         a = anchor(dm, fs.finding.file, fs.finding.line_start, fs.finding.line_end)
         if a is None:
             in_body.append(fs)
             continue
-        comment = {"path": a.path, "line": a.line, "side": "RIGHT", "body": render_comment(fs, a.note, style)}
+        body = render_comment(fs, a.note, style, _reraise_url(state, fs))
+        comment = {"path": a.path, "line": a.line, "side": "RIGHT", "body": body}
         if a.start_line is not None:
             comment["start_line"] = a.start_line
             comment["start_side"] = "RIGHT"
@@ -131,16 +189,17 @@ def render_review(state: ReviewState, dm: DiffMap, meta: RenderMeta, style: str 
 
     facts = style == "facts"
     rounds_word = "round" if meta.rounds == 1 else "rounds"
+    open_ids = {fs.finding.id for fs, _ in still_open}
     # the marker stays in both styles: has_marker finds an earlier review of the head by it, and it never renders
     lines = [
-        marker(meta.head, meta.rounds, counts["agreed"], counts["disputed"]),
+        head_marker,
         "| Level | Count |",
         "| --- | ---: |",
         f"| P0 | {by_level['P0']} |",
         f"| P1 | {by_level['P1']} |",
         f"| P2 | {by_level['P2']} |",
         f"| pre-existing | {len(pre_existing)} |",
-        f"| {'unconfirmed' if facts else 'disputed'} | {counts['disputed']} |",
+        f"| {'unconfirmed' if facts else 'disputed'} | {n_disputed} |",
         "",
     ]
     if not facts:
@@ -151,18 +210,23 @@ def render_review(state: ReviewState, dm: DiffMap, meta: RenderMeta, style: str 
             f"{counts['found_by_both']} found by both, {counts['withdrawn']} withdrawn after debate.",
             "",
         ]
-    if posted:
-        lines += [
-            f"- {fs.level}{', pre-existing' if fs.pre_existing else ''} `{fs.finding.file}:{fs.finding.line_start}` "
-            f"{_safe(_one_line(fs.finding.claim))}"
-            for fs in introduced + pre_existing
-        ]
-    else:
-        lines.append("No findings." if facts else "No findings survived the review.")
+    lines += [
+        f"- {fs.level}{', pre-existing' if fs.pre_existing else ''} `{fs.finding.file}:{fs.finding.line_start}` "
+        f"{_safe(_one_line(fs.finding.claim))}"
+        for fs in introduced + pre_existing
+        if fs.finding.id not in open_ids
+    ]
+    lines += ["", BLOCKING_LINE.format(word="unconfirmed" if facts else "disputed")]
+    if omitted:
+        lines += ["", f"{omitted} non-blocking suggestions were not posted."]
+    if still_open:
+        lines += ["", "### Still open from earlier reviews", ""]
+        lines += [f"- {fs.level} {_safe(_one_line(fs.finding.claim))} \u2014 earlier: {url}" for fs, url in still_open]
     if in_body:
         lines += ["", "### Findings outside the diff", ""]
         for fs in in_body:
-            lines += [render_comment(fs, "no changed line in this file to anchor to", style), ""]
+            note = "no changed line in this file to anchor to"
+            lines += [render_comment(fs, note, style, _reraise_url(state, fs)), ""]
     if pre_existing:
         lines += ["", "### Pre-existing issues", "", PRE_EXISTING_NOTE, ""]
         for fs in pre_existing:

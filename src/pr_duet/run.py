@@ -185,7 +185,7 @@ def suggest_event(state: ReviewState) -> str:
 
     See docs/github.md, Review event and the gate.
     """
-    introduced = [fs for fs in state.findings.values() if not fs.pre_existing]
+    introduced = [fs for fs in state.posted() if not fs.pre_existing]  # what the review lists, no more
     if any(fs.status == "agreed" and fs.finding.severity == "blocking" for fs in introduced):
         return "request-changes"
     if not any(fs.status in ("agreed", "disputed") for fs in introduced) and not state.active():
@@ -830,6 +830,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 state.round,
                 ", ".join(models["claude"]) or cfg.claude_model,
                 ", ".join(models["codex"]) or cfg.codex_model,
+                checkout.scope.get("since") if checkout.scope.get("mode") == "delta" else None,
             )
             styles = {}
             for s in STYLES:

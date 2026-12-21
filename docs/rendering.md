@@ -4,7 +4,7 @@ This page covers how pr-duet turns the final finding states into the review body
 
 ## No model in the loop
 
-`render.render_review(state, dm, meta, style)` in `src/pr_duet/render.py` is a pure function of the final `ReviewState`, the diff map (`diff.DiffMap`) and `RenderMeta` (head, rounds, and each side's model). No model writes or summarizes any part of the review. It returns a `Rendered` with the `body`, the inline `comments` (payload entries with `path`, `line`, `side`, `body`), and `in_body`, the ids of findings rendered in the body instead of inline.
+`render.render_review(state, dm, meta, style, blocking_only)` in `src/pr_duet/render.py` is a pure function of the final `ReviewState`, the diff map (`diff.DiffMap`) and `RenderMeta` (head, rounds, each side's model, and `since`, the delta base when the review covered only what changed). No model writes or summarizes any part of the review. It returns a `Rendered` with the `body`, the inline `comments` (payload entries with `path`, `line`, `side`, `body`), and `in_body`, the ids of findings rendered in the body instead of inline.
 
 `run._review` renders both styles on every run and stores them in `run.json` under `styles` (and in `dry-run.json` for a dry run). It prints or posts only the selected one. `review.md` holds the selected style as one text: the body, then each inline comment after a `---` line and its `` `path:line` `` (`run._preview`).
 
@@ -81,7 +81,12 @@ Claude found <x>, Codex found <y>, <z> found by both, <w> withdrawn after debate
 - "Claude found" and "Codex found" count every finding each side raised, withdrawn and merged ones included.
 - `round` is singular when `k` is 1.
 - The `facts` body drops the two summary lines and names the last row `unconfirmed`.
-- With nothing to post, the list is replaced by `No findings survived the review.` (`full`) or `No findings.` (`facts`).
+- Under the list, after a blank line, comes the blocking line: `Only agreed P0 and P1 findings block merging. P2 and unconfirmed findings are suggestions.` (`facts`; `full` says `disputed`).
+- The table counts, and the marker's `agreed` and `disputed`, count what `ReviewState.posted()` lists. A repeat of a declined prior that `posted()` holds back is in neither. `run.suggest_event` uses the same set.
+- With nothing to post, the body is the marker and one note, with no table and no blocking line: ``pr-duet found no issues at `<sha7>`.`` plus ``(changes since `<since7>`)`` when `meta.since` is set, plus `Earlier findings: N fixed, M declined by the author.` when any prior is fixed or declined.
+- `blocking_only` posts only agreed, introduced P0 and P1 findings: table and list for those, the blocking line, then `N non-blocking suggestions were not posted.` (N is the other posted findings). With none blocking the body is the marker and ``No blocking findings at `<sha7>`. N non-blocking suggestions were not posted.``
+- A finding whose `repeats` names an `open` prior gets no inline comment. It is listed under `### Still open from earlier reviews` as `- <level> <claim> — earlier: <prior url>` and counted at its level.
+- A P0 that repeats a declined prior opens with `Raised again after the author declined it: <prior url>`: the first line of a `facts` comment, the line after the marker in a `full` one. `priors.build` finds it by that text and the `discussion_r<id>` link, to mark the earlier prior `reraised`.
 - `### Findings outside the diff` holds each finding `diff.anchor` could not place, rendered as its inline comment would be, with the note `no changed line in this file to anchor to`.
 - If GitHub rejects the inline comments with 422, `render.fold_comments` appends `### Comments GitHub could not anchor to the diff`, with each comment under its `` `path:line` ``.
 
