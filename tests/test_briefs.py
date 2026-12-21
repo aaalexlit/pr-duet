@@ -647,3 +647,11 @@ def test_with_no_prior_fitting_the_section_still_states_the_rule_and_the_note(mo
     section = text.split("## Earlier pr-duet findings", 1)[1]
     assert "`declined`" in section and "2 priors were left out for length" in section
     assert "<pr_priors>" not in text
+
+
+def test_priors_rule_asks_to_report_an_open_prior_again():
+    text = round1_brief(ctx(priors=[_prior(1)]))
+    assert (
+        "If a prior is `open` and its defect is still at head, report it again as a finding with `repeats` set to "
+        "it. It is kept wherever it is."
+    ) in text

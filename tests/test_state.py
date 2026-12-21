@@ -611,3 +611,57 @@ def test_to_dict_marks_held_back_findings():
     findings = st.to_dict()["findings"]
     assert findings["X1"]["held_back"] is True and findings["X2"]["held_back"] is False
     assert [fs.finding.id for fs in st.posted()] == ["X2"]
+
+
+# ---- carried open blockers (docs/review-protocol.md, Carried open blockers) ------------------------------------
+
+
+def blocker(pid="G1", level="P1", confirmed=True) -> Prior:
+    p = prior(pid, path="a.py", line=5, replies=False)
+    p.level, p.confirmed = level, confirmed
+    return p
+
+
+def settled(*priors: Prior, status="open", shown=None) -> ReviewState:
+    st = with_priors(*priors)
+    docs = {side: [ps(p.id, status) for p in priors] for side in ("claude", "codex")}
+    st.settle_priors(docs, shown=shown)
+    return st
+
+
+def test_an_open_confirmed_p1_prior_without_a_repeat_is_carried():
+    st = settled(blocker("G1"), blocker("G2", level="P0"))
+    assert [p.id for p in st.carried()] == ["G1", "G2"]
+    assert [(p["id"], p["carried"]) for p in st.to_dict()["priors"]] == [("G1", True), ("G2", True)]
+
+
+def test_an_unconfirmed_or_p2_open_prior_is_not_carried():
+    st = settled(blocker("G1", confirmed=False), blocker("G2", level="P2"), blocker("G3", level="?"))
+    assert st.carried() == [] and not any(p["carried"] for p in st.to_dict()["priors"])
+
+
+def test_a_fixed_or_declined_prior_is_not_carried():
+    assert settled(blocker(), status="fixed").carried() == []
+    declined = blocker()
+    declined.replies = [reply()]
+    assert settled(declined, status="declined").carried() == []
+
+
+def test_a_prior_left_out_of_the_brief_is_not_carried():
+    st = settled(blocker("G1"), blocker("G2"), shown={"G2"})
+    assert [p.id for p in st.carried()] == ["G2"]
+
+
+def test_an_unsettled_prior_is_not_carried():
+    assert with_priors(blocker()).carried() == []
+
+
+def test_a_posted_repeat_replaces_the_carry_and_a_withdrawn_one_does_not():
+    st = settled(blocker())
+    st.add_findings("codex", [finding("X1", file="a.py", line_start=5, line_end=5, repeats="G1")], 1)
+    st.findings["X1"].status = "withdrawn"
+    assert [p.id for p in st.carried()] == ["G1"]
+    st.findings["X1"].status = "agreed"
+    assert st.carried() == []
+    st.findings["X1"].status = "disputed"
+    assert st.carried() == []

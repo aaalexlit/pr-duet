@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 
 from pr_duet.priors import Prior
@@ -70,6 +71,7 @@ class ReviewState:
         self.dropped: list[dict] = []
         self.log: list[str] = []
         self.priors: dict[str, Prior] = {}
+        self.shown: set[str] = set()  # the priors the round-1 brief listed: only these were settled by the reviewers
         # new-side lines a delta review (`--since`) puts in scope, per file; None: a full review, all in scope
         self.delta: dict[str, set[int]] | None = None
 
@@ -77,8 +79,10 @@ class ReviewState:
     def set_priors(self, priors: list[Prior]) -> None:
         self.priors = {p.id: p for p in priors}
 
-    def settle_priors(self, docs: dict[str, list[PriorStatus]]) -> None:
-        """Declined if either reviewer says so and a writer replied; fixed if both say so; else open."""
+    def settle_priors(self, docs: dict[str, list[PriorStatus]], shown: Iterable[str] | None = None) -> None:
+        """Declined if either reviewer says so and a writer replied; fixed if both say so; else open.
+        `shown` names the priors the brief listed (briefs.shown_priors); None: all of them."""
+        self.shown = set(self.priors) if shown is None else set(shown) & set(self.priors)
         for p in self.priors.values():
             said = [s.status for statuses in docs.values() for s in statuses if s.id == p.id]
             if "declined" in said and not p.replies:
@@ -94,6 +98,20 @@ class ReviewState:
                 p.status = "open"
             if p.replies:
                 p.reply_excerpt = " ".join(p.replies[-1].body.split())[:EXCERPT]
+
+    def carried(self) -> list[Prior]:
+        """Carried open blockers: confirmed P0 and P1 priors the brief showed, that settled open and that no
+        posted finding repeats. Each still blocks, though no reviewer reported it again this run."""
+        repeated = {fs.finding.repeats for fs in self.posted() if fs.finding.repeats}
+        return [
+            p
+            for p in self.priors.values()
+            if p.id in self.shown
+            and p.status == "open"
+            and p.confirmed
+            and p.level in ("P0", "P1")
+            and p.id not in repeated
+        ]
 
     def _declined(self, pid: str | None) -> Prior | None:
         p = self.priors.get(pid) if pid else None
@@ -335,6 +353,10 @@ class ReviewState:
         c["found_by_both"] = sum(1 for fs in self.findings.values() if fs.found_by_both)
         return c
 
+    def prior_records(self) -> list[dict]:
+        carried = {p.id for p in self.carried()}
+        return [prior_record(p, p.id in carried) for p in self.priors.values()]
+
     def to_dict(self) -> dict:
         return {
             "round": self.round,
@@ -347,6 +369,6 @@ class ReviewState:
                 for fid, fs in self.findings.items()
             },
             "dropped": list(self.dropped),
-            "priors": [prior_record(p) for p in self.priors.values()],
+            "priors": self.prior_records(),
             "log": list(self.log),
         }

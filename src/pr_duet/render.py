@@ -160,10 +160,11 @@ def render_review(
         keep = [fs for fs in posted if fs.status == "agreed" and not fs.pre_existing and fs.level in ("P0", "P1")]
         omitted = len(posted) - len(keep)
         posted = keep
+    carried = state.carried()  # earlier confirmed blockers still open: they block in every variant
     n_agreed = sum(1 for fs in posted if fs.status == "agreed")
     n_disputed = len(posted) - n_agreed
     head_marker = marker(meta.head, meta.rounds, n_agreed, n_disputed)
-    if not posted:
+    if not posted and not carried:
         return Rendered(f"{head_marker}\n{_clean_note(state, meta, omitted)}\n")
     counts = state.counts()
     introduced = [fs for fs in posted if not fs.pre_existing]
@@ -172,6 +173,8 @@ def render_review(
     by_level = {"P0": 0, "P1": 0, "P2": 0}
     for fs in introduced:
         by_level[fs.level] += 1
+    for p in carried:
+        by_level[p.level] += 1
     comments: list[dict] = []
     in_body: list[FindingState] = []
     still_open: list[tuple[FindingState, str]] = []
@@ -223,9 +226,10 @@ def render_review(
     lines += ["", BLOCKING_LINE.format(word="unconfirmed" if facts else "disputed")]
     if omitted:
         lines += ["", _not_posted(omitted)]
-    if still_open:
+    if still_open or carried:
         lines += ["", "### Still open from earlier reviews", ""]
         lines += [f"- {fs.level} {_safe(_one_line(fs.finding.claim))} \u2014 earlier: {url}" for fs, url in still_open]
+        lines += [f"- {p.level} {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}" for p in carried]
     if in_body:
         lines += ["", "### Findings outside the diff", ""]
         for fs in in_body:

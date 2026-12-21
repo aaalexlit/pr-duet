@@ -98,8 +98,9 @@ def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) ->
     return out
 
 
-def record(p: Prior) -> dict:
-    """What run.json keeps of a prior; its status and reply excerpt are filled in when the reviewers settle it."""
+def record(p: Prior, carried: bool = False) -> dict:
+    """What run.json keeps of a prior; its status and reply excerpt are filled in when the reviewers settle it.
+    `carried`: an open blocker that still blocks though no finding repeats it (ReviewState.carried)."""
     return {
         "id": p.id,
         "path": p.path,
@@ -110,4 +111,5 @@ def record(p: Prior) -> dict:
         "url": p.url,
         "status": p.status,
         "reply_excerpt": p.reply_excerpt,
+        "carried": carried,
     }

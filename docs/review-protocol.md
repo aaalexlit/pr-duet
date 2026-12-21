@@ -77,7 +77,7 @@ The rule the reviewers follow, one status per prior:
 - `declined`: a reply says it will not be changed, whatever the reason (by design, accepted risk, deferred, not a defect, out of scope). A declined prior is settled: do not report it again, even if you disagree with the reason. The only exception is a blocking security defect, which is reported with `repeats` set to the prior.
 - `open`: no reply from a person with write access, or a reply claims a fix that did not take.
 
-A finding that raises a prior again sets `repeats` to its id. `run.json` records each prior as `priors: [{id, path, line, level, confirmed, claim, url, status, reply_excerpt}]`; `status` stays `open` until the orchestrator settles it.
+A finding that raises a prior again sets `repeats` to its id. The brief also says: if a prior is `open` and its defect is still at head, report it again as a finding with `repeats` set to it; such a finding is kept wherever it is (see the delta check). `run.json` records each prior as `priors: [{id, path, line, level, confirmed, claim, url, status, reply_excerpt, carried}]`; `status` stays `open` until the orchestrator settles it, and `carried` is false until the orchestrator finds it a carried open blocker.
 
 ### Settling priors and dropping re-raises
 
@@ -94,6 +94,18 @@ After both round-1 documents return, and before any finding is added, `ReviewSta
 1. A `repeats` that is not a known prior id is set to `null` and logged; checking goes on.
 2. `repeats` names a declined prior and the finding is not P0, or the prior is itself a re-raise (`reraise`): dropped, reason `declined by author`. A P0 (blocking security) repeat of a declined prior is kept once: it is dropped when the prior is itself a re-raise or another prior is a re-raise that links to it (`Prior.reraised`, found by `priors.build` from the `discussion_r<id>` link in the re-raise's first line), so the next run does not post it again.
 3. `repeats` is `null`, the finding is not P0, and it is in the same file as a declined prior whose line is a number, with `[line_start, line_end]` overlapping the prior's line plus or minus 3: dropped, reason `overlaps declined G<id>`. A prior whose line is `"outdated"` or `"file"` has no line and never matches. This backstop catches a model that forgot to set `repeats`.
+
+### Carried open blockers
+
+A prior that settled `open` still describes a defect nobody fixed or answered. When the reviewers report it again, the repeating finding carries it. When they do not, `ReviewState.carried()` keeps it blocking all the same. A carried open blocker is a prior that:
+
+- the round-1 brief showed (`briefs.shown_priors`, passed to `settle_priors` as `shown`);
+- settled `open`;
+- was confirmed (`confirmed`, an agreed finding or a facts finding without `unconfirmed`);
+- is P0 or P1;
+- no finding in `ReviewState.posted()` names in `repeats`.
+
+It is computed from the final state, so a repeating finding that ends withdrawn leaves the prior carried. Each one is listed under `### Still open from earlier reviews` and counted at its level in the table, in both styles and in the blocking-only variant ([rendering.md](rendering.md)). `run.suggest_event` suggests `request-changes` while any is carried, and the review is never the clean note. `run.json` sets `"carried": true` on it in `priors` (top level and in `state`). It keeps blocking until the author replies (and a reviewer says `declined`), both reviewers say `fixed`, or a reviewer reports it again.
 
 The level in these checks is the finding as the reviewer emitted it (`blocking` with axis `security` is P0). `ReviewState.posted` leaves out a finding that repeats a declined prior and did not end `agreed`, so a disputed P0 repeat is not posted, and neither is one a downgrade turned into a P1 or P2: a repeat of a declined prior is posted only as an agreed P0.
 

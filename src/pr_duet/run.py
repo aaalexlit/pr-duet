@@ -188,6 +188,8 @@ def suggest_event(state: ReviewState) -> str:
     See docs/github.md, Review event and the gate.
     """
     introduced = [fs for fs in state.posted() if not fs.pre_existing]  # what the review lists, no more
+    if state.carried():  # an earlier confirmed blocker still open, listed under "Still open from earlier reviews"
+        return "request-changes"
     if any(fs.status == "agreed" and fs.finding.severity == "blocking" for fs in introduced):
         return "request-changes"
     if not any(fs.status in ("agreed", "disputed") for fs in introduced) and not state.active():
@@ -784,8 +786,8 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
             docs = sides(jobs, before)
             _tripwire(before, co.fingerprint_after(worktree, before))
             # settle the priors first: add_findings drops what re-raises a declined one
-            state.settle_priors({side: docs[side].priors for side in SIDES})
-            run.data["priors"] = [prior_record(p) for p in priors]
+            state.settle_priors({side: docs[side].priors for side in SIDES}, shown=prior_ids)
+            run.data["priors"] = state.prior_records()
             for side in SIDES:
                 state.add_findings(side, docs[side].findings, 1)
                 run.data["rounds"]["1"][side]["summary"] = docs[side].summary
@@ -824,6 +826,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 run.data["state"] = state.to_dict()
                 run.save()
 
+            run.data["priors"] = state.prior_records()  # `carried` follows what the rounds left posted
             # render, in every style: `post --style` publishes the one the dry run did not print
             style = opts.style or (cfg.style_own if own else cfg.style_others)
             dm = parse_new_side(checkout.patch)

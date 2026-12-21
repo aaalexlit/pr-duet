@@ -606,6 +606,59 @@ def test_run_with_no_prior_fitting_the_cap_asks_for_none(env, monkeypatch):
     assert "1 priors were left out for length" in runners["claude"].briefs[0]
 
 
+def _own_prior_gh(env, **kw):
+    """One earlier pr-duet inline finding on the PR: G11, an agreed P1, with no reply."""
+    body = (
+        "<!-- pr-duet:C1 status=agreed level=P1 -->\n> [!WARNING]\n"
+        "> **P1, agreed by both reviewers** (found by Claude, confirmed by Codex). Old blocker."
+    )
+    comment = {"id": 11, "user": {"login": "me"}, "path": "app.py", "line": 1, "body": body}
+    return gh_for(env["head"], env["base"], review_comments=[comment], writers=["me"], **kw)
+
+
+def test_an_open_prior_nobody_repeats_keeps_requesting_changes(env, capsys):
+    gh, ghrun = _own_prior_gh(env, author="someone")
+    still_open = [prior_status("G11", "open")]
+    _, factory = make_runners([findings_doc("claude", [], still_open)], [findings_doc("codex", [], still_open)])
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=True, ask=lambda prompt: "") == EXIT_OK
+    assert "Suggested event from the findings: request-changes" in capsys.readouterr().out
+    posted = ghrun.posted()[-1]
+    assert posted["event"] == "REQUEST_CHANGES" and posted["comments"] == []
+    assert "### Still open from earlier reviews" in posted["body"]
+    assert "- P1 Old blocker. \u2014 earlier: https://github.com/o/r/pull/7#discussion_r11" in posted["body"]
+    run_json = json.loads((run_dir_of(env) / "run.json").read_text())
+    assert [(p["id"], p["status"], p["carried"]) for p in run_json["priors"]] == [("G11", "open", True)]
+    assert run_json["state"]["priors"] == run_json["priors"]
+
+
+def test_a_delta_review_from_an_intermediate_head_drops_what_lies_outside_it(env):
+    import subprocess
+
+    from conftest import git_run
+
+    bare, work = env["tmp"] / "origin.git", env["tmp"] / "work"
+    git_run(["git", "clone", "-q", str(bare), str(work)], env["tmp"])
+    git_run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], work)
+    git_run(["git", "checkout", "-q", "-b", "more", "FETCH_HEAD"], work)
+    (work / "app.py").write_text("print(2)\nprint(3)\n")
+    git_run(["git", "commit", "-q", "-am", "second"], work)
+    new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work, text=True).strip()
+    git_run(["git", "push", "-q", "origin", "HEAD:refs/pull/7/head"], work)
+    gh, _ = gh_for(new_head, env["base"])
+    _, factory = make_runners(
+        [findings_doc("claude", [finding("C1", line=1), finding("C2", line=2)]), cross_doc()],
+        [findings_doc("codex", []), cross_doc([confirm("C2")])],
+    )
+    env["opts"].dry_run, env["opts"].since = True, env["head"]  # the first head: an intermediate commit of the PR
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    rdir = env["tmp"] / "cache" / "github.com" / "o__r" / "7" / new_head[:12]
+    run_json = json.loads((rdir / "run.json").read_text())
+    assert run_json["scope"] == {"mode": "delta", "since": env["head"]}
+    assert run_json["state"]["dropped"] == [{"side": "claude", "round": 1, "id": "C1", "reason": "outside delta"}]
+    review_md = (rdir / "review.md").read_text()
+    assert "C2 claim" in review_md and "C1 claim" not in review_md
+
+
 def _existing(env, gh):
     from pr_duet import forge
     from pr_duet.run import _existing_comments
@@ -1679,6 +1732,35 @@ def test_suggest_event():
     assert suggest_event(st) == "approve"
     st.findings["C1"].status = "disputed"
     assert suggest_event(st) == "approve"
+
+
+def _open_prior_state(level="P1"):
+    from pr_duet.priors import Prior
+    from pr_duet.protocol import PriorStatus
+
+    p = Prior("G9", 9, "a.py", 1, level, "old", False, True, None, "https://github.com/o/r/pull/7#discussion_r9")
+    st = ReviewState(4, 0.5)
+    st.set_priors([p])
+    st.settle_priors({side: [PriorStatus("G9", "open", "r")] for side in ("claude", "codex")})
+    return st
+
+
+def test_suggest_event_requests_changes_for_a_carried_open_blocker():
+    st = _open_prior_state()
+    st.end_round(1)
+    assert [p.id for p in st.carried()] == ["G9"] and suggest_event(st) == "request-changes"
+    assert suggest_event(_open_prior_state("P2")) == "approve"
+
+
+def test_suggest_event_requests_changes_for_an_agreed_p1_repeating_an_open_prior():
+    from pr_duet.protocol import Finding
+
+    st = _open_prior_state()
+    f = Finding("C1", "a.py", 1, 1, "blocking", "correctness", "c", "e", "r", 0.9, repeats="G9")
+    st.add_findings("claude", [f], 1)
+    st.findings["C1"].status, st.findings["C1"].awaiting = "agreed", "none"
+    st.end_round(1)
+    assert st.carried() == [] and suggest_event(st) == "request-changes"
 
 
 def test_sigterm_cancels_both_sides_and_cleans_up(env, monkeypatch):

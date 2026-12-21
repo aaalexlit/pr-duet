@@ -520,3 +520,42 @@ def test_suggest_event_ignores_a_held_back_repeat():
     from pr_duet.run import suggest_event
 
     assert suggest_event(held_back_state()) == "approve"
+
+
+def carried_state(findings=()) -> ReviewState:
+    """G9, an open confirmed P1 prior both reviewers left open, with no finding repeating it."""
+    from pr_duet.protocol import PriorStatus
+
+    st = ReviewState(4, 0.5)
+    st.set_priors([mk_prior(9, "open", line=4)])
+    st.settle_priors({side: [PriorStatus("G9", "open", "r")] for side in ("claude", "codex")})
+    st.add_findings("claude", list(findings), 1)
+    for fs in st.findings.values():
+        fs.status, fs.awaiting = "agreed", "none"
+    st.end_round(1)
+    return st
+
+
+def test_a_carried_open_blocker_is_listed_and_counted_in_every_variant():
+    st = carried_state()
+    line = f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9"
+    for style in ("full", "facts"):
+        for b in (False, True):
+            out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style, blocking_only=b)
+            lines = out.body.splitlines()
+            assert "### Still open from earlier reviews" in lines and line in lines
+            assert "| P1 | 1 |" in lines and out.comments == []
+            assert "found no issues" not in out.body and "No blocking findings" not in out.body
+
+
+def test_a_carried_blocker_follows_the_finding_based_still_open_lines():
+    st = carried_state([finding("C1", start=4, end=4, severity="non-blocking", claim="Old one.")])
+    st.priors["G7"] = mk_prior(7, "open", line=4)
+    st.findings["C1"].finding.repeats = "G7"
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 1))
+    section = out.body.split("### Still open from earlier reviews\n\n", 1)[1].splitlines()
+    assert section[:2] == [
+        f"- P2 Old one. \u2014 earlier: {PR_URL}#discussion_r7",
+        f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9",
+    ]
+    assert "| P1 | 1 |" in out.body and "| P2 | 1 |" in out.body
