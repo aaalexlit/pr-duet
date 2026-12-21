@@ -592,3 +592,11 @@ def test_priors_are_capped_and_sanitized():
     text = round1_brief(ctx(priors=[_prior(40, [big]), hidden, *many]))
     assert "hidden" not in text.split("## Earlier pr-duet findings", 1)[1]
     assert "[cut]" in text and "priors were left out" in text
+
+
+def test_output_contract_names_repeats_and_priors_even_without_priors():
+    text = round1_brief(ctx())
+    assert "Set `repeats` on every finding" in text and "`priors` holds one status per earlier" in text
+    assert '"repeats"' in text and '"priors"' in text  # the schema block
+    assert "Set `repeats` on each" in cross_brief(ctx(), 2, [], [])
+    assert "Set `repeats`" not in cross_brief(ctx(), 3, [], [])

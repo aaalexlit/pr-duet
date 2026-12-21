@@ -42,6 +42,6 @@ Repository standards files are authoritative: a rule such as "never flag files w
 
 ## Output
 
-Return only one JSON document matching this schema, nothing before or after it. Number your findings `$prefix$start_index`, `$prefix$next_index`, and so on. Set `head` to `$head`.
+Return only one JSON document matching this schema, nothing before or after it. Number your findings `$prefix$start_index`, `$prefix$next_index`, and so on. Set `head` to `$head`. Set `repeats` on every finding to the `G<n>` id of the earlier pr-duet finding it raises again, or to `null`. `priors` holds one status per earlier pr-duet finding listed above, and is `[]` when none is listed.
 
 $schema

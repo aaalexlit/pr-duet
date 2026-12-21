@@ -545,6 +545,7 @@ def cross_brief(ctx: BriefContext, round_no: int, to_judge: list[FindingState], 
         note = (
             f"This is the only round in which you may add `new_findings`: blocking defects the other reviewer "
             f"missed and you did not report, same shape and bar as round 1, numbered from `{PREFIX[ctx.side]}{ctx.start_index}`. "
+            f"Set `repeats` on each to the `G<n>` id of the earlier pr-duet finding it raises again, or `null`. "
             f"Leave the list empty if there are none."
         )
     else:

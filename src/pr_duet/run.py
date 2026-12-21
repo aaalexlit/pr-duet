@@ -28,6 +28,7 @@ from pr_duet.hook import CLAUDE_CHILD_AGENT_TOOLS, codex_config, mcp_allowed
 from pr_duet.hook import settings as hook_settings
 from pr_duet.priors import Prior
 from pr_duet.priors import build as build_priors
+from pr_duet.priors import record as prior_record
 from pr_duet.protocol import (
     CROSS_SCHEMA,
     CROSS_SCHEMA_NAME,
@@ -492,21 +493,6 @@ def _existing_comments(
     )
 
 
-def _prior_record(p: Prior) -> dict:
-    """What run.json keeps of a prior; its status and reply excerpt are filled in when the reviewers settle it."""
-    return {
-        "id": p.id,
-        "path": p.path,
-        "line": p.line,
-        "level": p.level,
-        "confirmed": p.confirmed,
-        "claim": p.claim,
-        "url": p.url,
-        "status": p.status,
-        "reply_excerpt": p.reply_excerpt,
-    }
-
-
 def _shown(hits: list[str]) -> str:
     return ", ".join(hits[:10]) + (f", and {len(hits) - 10} more" if len(hits) > 10 else "")
 
@@ -563,7 +549,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
             run = _Run(rdir, target, info, cfg)
             run.data["directions"] = opts.directions
             pr_comments, withheld, run.data["pr_comments"], priors = _existing_comments(gh, target, err)
-            run.data["priors"] = [_prior_record(p) for p in priors]
+            run.data["priors"] = [prior_record(p) for p in priors]
             run.save()
             clone = _resolve_clone(opts, target, root, err, gh.env)
             fetched = co.fetch_pr(clone, target.number, info.base_ref, env=gh.env)
@@ -602,6 +588,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
             run.save()
 
             state = ReviewState(cfg.max_rounds, cfg.min_confidence)
+            state.set_priors(priors)
             # The reviewers' own gh calls read GitHub as the run's account too, whichever account is active,
             # through a config dir in the owner-only run dir: outside the worktree and its caches, where a
             # sandboxed reviewer command may write, and removed when the run ends (a crashed run's copy, token
@@ -751,8 +738,10 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                     run.data["rounds"][str(round_no)][side]["resume_failed"] = resume_failed
                 return doc
 
+            prior_ids = frozenset(p.id for p in priors)
+
             def parse_findings_for(side):
-                return lambda raw: parse_findings(_require(raw), side)
+                return lambda raw: parse_findings(_require(raw), side, prior_ids=prior_ids)
 
             def sides(jobs: dict, before: dict) -> dict:
                 """Both reviewers, then the tripwire: on a failure as well, since the CLI that failed or was
@@ -779,6 +768,9 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 )
             docs = sides(jobs, before)
             _tripwire(before, co.fingerprint_after(worktree, before))
+            # settle the priors first: add_findings drops what re-raises a declined one
+            state.settle_priors({side: docs[side].priors for side in SIDES})
+            run.data["priors"] = [prior_record(p) for p in priors]
             for side in SIDES:
                 state.add_findings(side, docs[side].findings, 1)
                 run.data["rounds"]["1"][side]["summary"] = docs[side].summary
@@ -803,7 +795,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                     vids = {fs.finding.id for fs in inputs[side].to_judge}
                     rids = {fs.finding.id for fs in inputs[side].to_answer}
                     mine = {fid for fid, fs in state.findings.items() if fs.side == side}
-                    parse = (lambda s, v, r, o: lambda raw: parse_cross(_require(raw), s, v, r, own_ids=o))(
+                    parse = (lambda s, v, r, o: lambda raw: parse_cross(_require(raw), s, v, r, own_ids=o, prior_ids=prior_ids))(
                         side, vids, rids, mine
                     )
                     jobs[side] = partial(call, side, round_no, brief, CROSS_SCHEMA, CROSS_SCHEMA_NAME, parse)

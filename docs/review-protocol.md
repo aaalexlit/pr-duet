@@ -68,6 +68,24 @@ The rule the reviewers follow, one status per prior:
 
 A finding that raises a prior again sets `repeats` to its id. `run.json` records each prior as `priors: [{id, path, line, level, confirmed, claim, url, status, reply_excerpt}]`; `status` stays `open` until the orchestrator settles it.
 
+### Settling priors and dropping re-raises
+
+After both round-1 documents return, and before any finding is added, `ReviewState.settle_priors` (`state.py`) sets each prior's status from the two `priors` lists:
+
+- `declined` when either reviewer said `declined` and the prior has at least one reply from a writer. A `declined` with no writer reply is not trusted: the prior stays `open` and the log has `prior G<id>: declined without a writer reply, kept open`.
+- `fixed` when both reviewers said `fixed`.
+- `open` otherwise.
+
+`reply_excerpt` is the last writer reply, first 300 characters, on one line. Both statuses go to `run.json` (`priors` at the top level and in `state`).
+
+`ReviewState.add_findings` then applies these checks after the confidence floor, in order. A dropped finding goes to `ReviewState.dropped` with a `reason` and a log line:
+
+1. A `repeats` that is not a known prior id is set to `null` and logged; checking goes on.
+2. `repeats` names a declined prior and the finding is not P0, or the prior is itself a re-raise (`reraise`): dropped, reason `declined by author`. A P0 (blocking security) repeat of a declined prior that is not itself a re-raise is kept, once.
+3. `repeats` is `null`, the finding is not P0, and it is in the same file as a declined prior whose line is a number, with `[line_start, line_end]` overlapping the prior's line plus or minus 3: dropped, reason `overlaps declined G<id>`. A prior whose line is `"outdated"` or `"file"` has no line and never matches. This backstop catches a model that forgot to set `repeats`.
+
+The level in these checks is the finding as the reviewer emitted it (`blocking` with axis `security` is P0). `ReviewState.posted` leaves out a finding that repeats a declined prior and did not end `agreed`, so a disputed P0 repeat is not posted.
+
 ## Cross-examination rounds
 
 From round 2 on, `ReviewState.inputs_for(side)` builds each side's input:
@@ -219,7 +237,7 @@ The bar is in `prompts/round1.md`, and the cross brief holds the reviewers to th
 
 `evidence` names the trigger and the wrong result, and quotes the command and output where a grep or query settles it. Repository standards files are authoritative. Zero findings with `verdict: approve` is the correct answer for a clean diff, and the brief asks for under 15 findings (not enforced).
 
-Confidence scale: 0.9 to 1.0 traced through to the wrong result; 0.7 to 0.9 mechanism quoted, trigger realistic but unverified; 0.5 to 0.7 plausible but a guard was not ruled out. Below `min_confidence` (default 0.5, `--min-confidence`) the reviewer should not emit, and `ReviewState.add_findings` drops any finding strictly below it before the other side sees it, recording it in `ReviewState.dropped`.
+Confidence scale: 0.9 to 1.0 traced through to the wrong result; 0.7 to 0.9 mechanism quoted, trigger realistic but unverified; 0.5 to 0.7 plausible but a guard was not ruled out. Below `min_confidence` (default 0.5, `--min-confidence`) the reviewer should not emit, and `ReviewState.add_findings` drops any finding strictly below it before the other side sees it, recording it in `ReviewState.dropped` (without a `reason`; the drops above carry one).
 
 ## Origin: introduced or pre-existing
 

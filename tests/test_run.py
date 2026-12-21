@@ -33,18 +33,24 @@ from test_runners import REAL_REDACTED
 HEAD_FIELDS = "number,title,body,author,headRefOid,baseRefOid,baseRefName,headRefName,url,state,isDraft"
 
 
-def findings_doc(side: str, items: list[dict]) -> dict:
+def prior_status(pid: str, status: str = "open") -> dict:
+    return {"id": pid, "status": status, "reason": "r"}
+
+
+def findings_doc(side: str, items: list[dict], priors: list[dict] = ()) -> dict:
     return {
         "schema": "pr-duet.findings.v2",
         "head": "h",
         "verdict": "needs-attention" if items else "approve",
         "summary": "s",
         "findings": items,
-        "priors": [],
+        "priors": list(priors),
     }
 
 
-def finding(fid, file="app.py", line=1, severity="blocking", axis="correctness", conf=0.9, origin="introduced"):
+def finding(
+    fid, file="app.py", line=1, severity="blocking", axis="correctness", conf=0.9, origin="introduced", repeats=None
+):
     return {
         "id": fid,
         "file": file,
@@ -57,7 +63,7 @@ def finding(fid, file="app.py", line=1, severity="blocking", axis="correctness",
         "recommendation": "rec",
         "confidence": conf,
         "origin": origin,
-        "repeats": None,
+        "repeats": repeats,
     }
 
 
@@ -437,11 +443,11 @@ def test_own_pr_dry_run_prints_and_posts_nothing(env, capsys):
     assert "C1 claim" in runners["codex"].briefs[1]
 
 
-def _two_round_runners():
+def _two_round_runners(priors=()):
     return make_runners(
-        [findings_doc("claude", [finding("C1")]), cross_doc([confirm("X1")])],
+        [findings_doc("claude", [finding("C1")], priors), cross_doc([confirm("X1")])],
         [
-            findings_doc("codex", [finding("X1", line=1, severity="non-blocking", axis="tests")]),
+            findings_doc("codex", [finding("X1", line=1, severity="non-blocking", axis="tests")], priors),
             cross_doc([confirm("C1")]),
         ],
     )
@@ -482,7 +488,7 @@ def test_existing_comments_by_writers_reach_both_reviewers(env, capsys):
         issue_comments=[{"id": 20, "user": {"login": "lead"}, "body": "Also​ check <!-- hidden -->docs."}],
         writers=["lead", "me"],
     )
-    runners, factory = _two_round_runners()
+    runners, factory = _two_round_runners([prior_status("G11"), prior_status("G13")])
     env["opts"].dry_run = True
     assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
     for side in ("claude", "codex"):
@@ -511,6 +517,40 @@ def test_existing_comments_by_writers_reach_both_reviewers(env, capsys):
         "threads": "read",
     }
     assert "without write access: stranger" in capsys.readouterr().err
+
+
+def test_run_settles_priors_before_adding_findings(env):
+    # One own prior with a writer reply; both reviewers say it was declined and codex raises it again as P2.
+    gh, _ = gh_for(
+        env["head"],
+        env["base"],
+        review_comments=[
+            {"id": 11, "user": {"login": "me"}, "path": "app.py", "line": 3, "body": "<!-- pr-duet:C1 x -->Old"},
+            {"id": 12, "user": {"login": "lead"}, "path": "app.py", "line": 3, "in_reply_to_id": 11, "body": "By design."},
+        ],
+        writers=["lead", "me"],
+    )
+    declined = [prior_status("G11", "declined")]
+    runners, factory = make_runners(
+        [findings_doc("claude", [finding("C1", line=9)], declined), cross_doc([confirm("X1")])],
+        [
+            findings_doc(
+                "codex",
+                [finding("X1", line=3, severity="non-blocking", axis="tests", repeats="G11")],
+                declined,
+            ),
+            cross_doc([confirm("C1")]),
+        ],
+    )
+    env["opts"].dry_run = True
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    run_json = json.loads((run_dir_of(env) / "run.json").read_text())
+    assert run_json["state"]["dropped"] == [{"side": "codex", "round": 1, "id": "X1", "reason": "declined by author"}]
+    assert "X1" not in run_json["state"]["findings"]
+    assert [(p["id"], p["status"], p["reply_excerpt"]) for p in run_json["priors"]] == [("G11", "declined", "By design.")]
+    assert run_json["state"]["priors"] == run_json["priors"]
+    review_md = (run_dir_of(env) / "review.md").read_text()
+    assert "X1 claim" not in review_md and "C1 claim" in review_md
 
 
 def _existing(env, gh):

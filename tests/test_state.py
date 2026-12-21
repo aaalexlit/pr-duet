@@ -3,7 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from pr_duet.protocol import CrossDoc, Finding, Response, Verdict, parse_findings
+from pr_duet.forge import PRComment
+from pr_duet.priors import Prior
+from pr_duet.protocol import CrossDoc, Finding, PriorStatus, Response, Verdict, parse_findings
 from pr_duet.state import CrossInput, ReviewState
 
 
@@ -324,3 +326,178 @@ def test_to_dict_round_trips_json(state: ReviewState):
     data = json.loads(text)
     assert data["round"] == 1 and set(data["findings"]) == {"C1", "C2", "X1", "X2"}
     assert data["findings"]["C1"]["finding"]["claim"].startswith("Retry loop")
+
+
+# ---- priors: settling and re-raises -----------------------------------------------------------------------
+
+
+def reply(body="By design.", rid=2):
+    return PRComment(kind="inline", id=rid, author="me", body=body, created_at="2026-01-01T00:00:00Z", thread=1)
+
+
+def prior(pid="G1", line=50, path="f.py", reraise=False, replies=True, **kw) -> Prior:
+    return Prior(
+        id=pid,
+        comment_id=int(pid[1:]),
+        path=path,
+        line=line,
+        level="P2",
+        claim="old claim",
+        reraise=reraise,
+        confirmed=True,
+        resolved=None,
+        url="u",
+        replies=[reply()] if replies is True else (replies or []),
+        **kw,
+    )
+
+
+def ps(pid, status):
+    return PriorStatus(id=pid, status=status, reason="r")
+
+
+def with_priors(*priors: Prior) -> ReviewState:
+    st = ReviewState(4, 0.5)
+    st.set_priors(list(priors))
+    return st
+
+
+def declined_state(**kw) -> ReviewState:
+    st = with_priors(prior(**kw))
+    st.settle_priors({"claude": [ps("G1", "declined")], "codex": [ps("G1", "open")]})
+    return st
+
+
+def test_declined_needs_a_writer_reply():
+    st = with_priors(prior(replies=False))
+    st.settle_priors({"claude": [ps("G1", "declined")], "codex": [ps("G1", "open")]})
+    assert st.priors["G1"].status == "open"
+    assert "prior G1: declined without a writer reply, kept open" in st.log
+
+
+def test_either_side_declined_wins():
+    for claude, codex in (("declined", "open"), ("open", "declined"), ("fixed", "declined")):
+        st = with_priors(prior())
+        st.settle_priors({"claude": [ps("G1", claude)], "codex": [ps("G1", codex)]})
+        assert st.priors["G1"].status == "declined", (claude, codex)
+
+
+def test_fixed_needs_both_sides():
+    st = with_priors(prior(), prior("G2"))
+    st.settle_priors(
+        {"claude": [ps("G1", "fixed"), ps("G2", "fixed")], "codex": [ps("G1", "fixed"), ps("G2", "open")]}
+    )
+    assert st.priors["G1"].status == "fixed" and st.priors["G2"].status == "open"
+
+
+def test_settle_keeps_the_last_reply_as_one_line_excerpt():
+    p = prior(replies=[reply("first", 2), reply("line one\n" + "x" * 400, 3)])
+    st = with_priors(p)
+    st.settle_priors({"claude": [ps("G1", "declined")], "codex": [ps("G1", "declined")]})
+    ex = st.priors["G1"].reply_excerpt
+    assert "\n" not in ex and ex.startswith("line one x") and len(ex) == 300
+
+
+def test_p2_repeating_declined_is_dropped():
+    st = declined_state()
+    added = st.add_findings("codex", [finding("X1", severity="non-blocking", repeats="G1")], 1)
+    assert added == [] and "X1" not in st.findings
+    assert st.dropped[0]["reason"] == "declined by author" and st.dropped[0]["id"] == "X1"
+    assert any("declined by author" in line for line in st.log)
+
+
+def test_p0_repeating_declined_is_kept_once():
+    st = declined_state(reraise=False)
+    added = st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"] and st.dropped == []
+
+
+def test_p0_repeating_a_reraise_is_dropped():
+    st = declined_state(reraise=True)
+    added = st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    assert added == [] and st.dropped[0]["reason"] == "declined by author"
+
+
+def test_disputed_p0_repeat_of_declined_not_posted():
+    st = declined_state()
+    st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    st.findings["X1"].status = "disputed"
+    assert st.posted() == []
+    st.findings["X1"].status = "agreed"
+    assert [fs.finding.id for fs in st.posted()] == ["X1"]
+
+
+def test_unrelated_disputed_finding_still_posted():
+    st = declined_state()
+    st.add_findings("codex", [finding("X1", axis="security")], 1)
+    st.findings["X1"].status = "disputed"
+    assert [fs.finding.id for fs in st.posted()] == ["X1"]
+
+
+def test_overlap_backstop_drops_unlinked_p2():
+    st = declined_state(line=50)
+    added = st.add_findings(
+        "codex", [finding("X1", file="f.py", line_start=52, line_end=60, severity="non-blocking")], 1
+    )
+    assert added == [] and st.dropped[0]["reason"] == "overlaps declined G1"
+    assert any("overlaps declined G1" in line for line in st.log)
+
+
+def test_overlap_backstop_window_is_three_lines():
+    st = declined_state(line=50)
+    near = finding("X1", file="f.py", line_start=40, line_end=47, severity="non-blocking")
+    far = finding("X2", file="f.py", line_start=40, line_end=46, severity="non-blocking")
+    assert [fs.finding.id for fs in st.add_findings("codex", [near], 1)] == []
+    assert [fs.finding.id for fs in st.add_findings("codex", [far], 1)] == ["X2"]
+
+
+def test_overlap_backstop_spares_p0():
+    st = declined_state(line=50)
+    added = st.add_findings("codex", [finding("X1", file="f.py", line_start=52, line_end=60, axis="security")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"]
+
+
+def test_overlap_backstop_ignores_outdated_prior():
+    st = declined_state(line="outdated")
+    added = st.add_findings("codex", [finding("X1", file="f.py", line_start=50, severity="non-blocking")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"]
+
+
+def test_overlap_backstop_ignores_whole_file_prior():
+    st = declined_state(line="file")
+    added = st.add_findings("codex", [finding("X1", file="f.py", line_start=50, severity="non-blocking")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"]
+
+
+def test_overlap_backstop_other_file_kept():
+    st = declined_state(line=50)
+    added = st.add_findings("codex", [finding("X1", file="g.py", line_start=50, severity="non-blocking")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"]
+
+
+def test_overlap_backstop_only_for_declined_priors():
+    st = with_priors(prior())
+    st.settle_priors({"claude": [ps("G1", "open")], "codex": [ps("G1", "open")]})
+    added = st.add_findings("codex", [finding("X1", file="f.py", line_start=50, severity="non-blocking")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"]
+
+
+def test_unknown_repeats_cleared_and_logged():
+    st = declined_state()
+    added = st.add_findings("codex", [finding("X1", file="g.py", severity="non-blocking", repeats="G99")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"] and added[0].finding.repeats is None
+    assert any("G99" in line and "unknown" in line for line in st.log)
+
+
+def test_repeating_an_open_prior_is_kept():
+    st = with_priors(prior())
+    st.settle_priors({"claude": [ps("G1", "open")], "codex": [ps("G1", "open")]})
+    added = st.add_findings("codex", [finding("X1", severity="non-blocking", repeats="G1")], 1)
+    assert [fs.finding.id for fs in added] == ["X1"]
+
+
+def test_to_dict_has_priors_and_dropped_reason():
+    st = declined_state()
+    st.add_findings("codex", [finding("X1", severity="non-blocking", repeats="G1")], 1)
+    d = st.to_dict()
+    assert d["priors"][0]["id"] == "G1" and d["priors"][0]["status"] == "declined" and d["dropped"][0]["reason"] == "declined by author"

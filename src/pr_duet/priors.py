@@ -78,3 +78,18 @@ def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) ->
             )
         )
     return out
+
+
+def record(p: Prior) -> dict:
+    """What run.json keeps of a prior; its status and reply excerpt are filled in when the reviewers settle it."""
+    return {
+        "id": p.id,
+        "path": p.path,
+        "line": p.line,
+        "level": p.level,
+        "confirmed": p.confirmed,
+        "claim": p.claim,
+        "url": p.url,
+        "status": p.status,
+        "reply_excerpt": p.reply_excerpt,
+    }
