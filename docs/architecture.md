@@ -160,7 +160,7 @@ Nothing is posted unless a row says the run goes on or posts.
 | Invalid findings or cross document | One correction turn in the same session, then abort. |
 | Resume fails | Fresh session with the round-1 brief and the exchange so far, only when the resumed session produced no output and did not time out; otherwise abort. |
 | Mutating command, disallowed tool, child agent, more than `max_refusals` refused calls, or a worktree change | Abort, exit 1. See [guards.md](guards.md). |
-| Secret in the rendered review | Abort; the review stays in `review.md` or `run.json` for inspection. |
+| Secret in the rendered review | Abort; the review stays in `review.md` or `run.json` for inspection. The message names `review.md` when the printed style holds the hit, else `run.json` and the first key whose variants hold it (`styles`, `blocking_only`, `followups`). |
 | Head moved during the review | Abort at the post step. |
 | Ctrl-C, SIGTERM or SIGHUP | Both reviewers cancelled, worktree removed, lock released, `run.json` marked `aborted: interrupted`, exit 1. |
 | GitHub rejects the inline comments with 422 | Posted once more with the comments folded into the body. |

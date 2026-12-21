@@ -868,8 +868,20 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 )
             )
             if hits:
-                # review.md holds the selected style only; a hit only in the other one is in run.json's "styles"
-                where = rdir / "review.md" if scan_secrets(preview) else f'{rdir / "run.json"} under "styles"'
+                # review.md holds the selected style only; a hit elsewhere is in run.json, under the first key
+                # whose variants hold it
+                where = rdir / "review.md"
+                if not scan_secrets(preview):
+                    groups = (("styles", styles), ("blocking_only", blocking_only), ("followups", followups))
+                    key = next(
+                        (
+                            k
+                            for k, variants in groups
+                            if scan_secrets("\n".join(_preview(v["body"], v["comments"]) for v in variants.values()))
+                        ),
+                        "styles",  # a hit only across two texts' join: run.json holds them all
+                    )
+                    where = f'{rdir / "run.json"} under "{key}"'
                 raise Abort(
                     f"the rendered review contains what looks like a secret ({_shown(hits)}); nothing posted. "
                     f"It is in {where}"

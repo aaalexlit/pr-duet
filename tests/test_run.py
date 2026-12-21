@@ -1602,6 +1602,29 @@ def test_secret_only_in_the_other_style_points_at_run_json(env, capsys):
     assert "ghp_" not in (run_dir_of(env) / "review.md").read_text()
 
 
+@pytest.mark.parametrize("variant", ["blocking_only", "followups"])
+def test_secret_only_in_a_variant_points_at_its_key(env, capsys, monkeypatch, variant):
+    from pr_duet.render import Rendered
+    from pr_duet.render import render_review as real
+
+    # Split literals so pr-duet's own secret scan ignores this fixture when it reviews this repository.
+    leak = "GITHUB_" + "TOKEN=ghp_" + "a1" * 18
+
+    def leaky(*args, **kw):
+        r = real(*args, **kw)
+        return Rendered(r.body + leak, r.comments, r.in_body) if kw.get(variant) else r
+
+    monkeypatch.setattr(run_mod, "render_review", leaky)
+    gh, ghrun = gh_for(env["head"], env["base"])
+    _, factory = make_runners(
+        [findings_doc("claude", [finding("C1")]), cross_doc()], [findings_doc("codex", []), cross_doc([confirm("C1")])]
+    )
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_FAIL
+    assert ghrun.posted() == []
+    err = capsys.readouterr().err
+    assert "github token" in err and f'run.json under "{variant}"' in err and 'under "styles"' not in err
+
+
 @pytest.mark.parametrize("reused", [False, True])
 def test_run_directory_is_private_to_the_user(env, reused):
     # raw.jsonl holds whatever a reviewer read (a trusted .env included), and review.md is kept even when it
