@@ -73,7 +73,7 @@ It drops empty bodies, such as an approval with no text. It also drops a review 
 
 ### pr-duet's own comments
 
-A body that opens with `<!-- pr-duet head=` or `<!-- pr-duet:` is pr-duet's own (`run._marked`); its review bodies are left out. A facts-style inline comment has no marker, so it is known by its `pull_request_review_id` naming a marked review. A person who quotes the marker further into a comment is not treated as pr-duet. pr-duet's own inline comments are not shown as "already raised", which would let a finding nobody fixed go unraised: they become priors, and the replies by writers in their threads go with them (see [review-protocol.md](review-protocol.md#earlier-pr-duet-findings)).
+A body that opens with `<!-- pr-duet head=` or `<!-- pr-duet:` is pr-duet's own (`run._marked`); its review bodies are left out. A marker is text anyone can type, so a marked comment or review counts as pr-duet's only when its author passes the write check below (it need not be the run's own account); otherwise it is dropped, neither kept nor a prior. A facts-style inline comment has no marker, so it is known by its `pull_request_review_id` naming a marked review. A person who quotes the marker further into a comment is not treated as pr-duet. pr-duet's own inline comments are not shown as "already raised", which would let a finding nobody fixed go unraised: they become priors, and the replies by writers in their threads go with them (see [review-protocol.md](review-protocol.md#earlier-pr-duet-findings)).
 
 ### Write-access filter
 

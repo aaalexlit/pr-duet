@@ -413,15 +413,16 @@ def _existing_comments(
         _say(err, f"could not read the PR's existing comments; reviewing without them ({str(e).splitlines()[0]})")
         return [], 0, {"error": str(e)}, []
     # an inline comment in the facts style carries no marker of its own, so it is known by the marked review it was
-    # posted with
-    own_reviews = {c.id for c in fetched if c.kind == "review" and c.id and _marked(c.body)}
+    # posted with. A marker is text anyone can type, so a marked comment or review counts as pr-duet's only when its
+    # author passes the write check below, like any other comment; otherwise it is dropped (not a prior, not kept).
+    marked_reviews = {c.id for c in fetched if c.kind == "review" and c.id and _marked(c.body)}
     own_inline = [
         c
         for c in fetched
-        if c.kind == "inline" and (_marked(c.body) or c.review_id in own_reviews) and c.thread in (None, c.id)
+        if c.kind == "inline" and (_marked(c.body) or c.review_id in marked_reviews) and c.thread in (None, c.id)
     ]
-    own_ids = {c.id for c in own_inline}
-    others = [c for c in fetched if not _marked(c.body) and not (c.kind == "inline" and c.review_id in own_reviews)]
+    others = [c for c in fetched if not _marked(c.body) and not (c.kind == "inline" and c.review_id in marked_reviews)]
+    marked_all = [c for c in fetched if _marked(c.body) or (c.kind == "inline" and c.review_id in marked_reviews)]
     # Whether each inline thread is resolved: a resolved thread whose fix did not take must still be reported, so
     # the reviewers skip only an open one. A read that fails leaves every thread unknown, which they treat as
     # maybe resolved: a failure costs a repeated comment, never a missed defect.
@@ -441,7 +442,7 @@ def _existing_comments(
     writers: dict[str, bool | None] = {}
     unchecked: list[str] = []  # the check failed: not known to lack write access, and left out all the same
     fallback = False
-    for login in dict.fromkeys(c.author for c in others):
+    for login in dict.fromkeys(c.author for c in others + marked_all):
         if fallback:
             writers[login] = None
             continue
@@ -455,16 +456,18 @@ def _existing_comments(
                 f"could not check whether {login} has write access; leaving their comments out ({str(e).splitlines()[0]})",
             )
         fallback = writers[login] is None
-    kept = [
-        c
-        for c in others
-        if writers[c.author] or (writers[c.author] is None and c.association in forge.TRUSTED_ASSOCIATIONS)
-    ]
+
+    def trusted(c: forge.PRComment) -> bool:
+        return bool(writers[c.author]) or (writers[c.author] is None and c.association in forge.TRUSTED_ASSOCIATIONS)
+
+    kept = [c for c in others if trusted(c)]
+    own_inline = [c for c in own_inline if trusted(c)]
+    own_ids = {c.id for c in own_inline}
     replies = [c for c in kept if c.kind == "inline" and c.thread in own_ids and c.id not in own_ids]
     kept = [c for c in kept if not (c.kind == "inline" and c.thread in own_ids)]
     priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}")
     withheld = sum(c.author in unchecked for c in others)
-    no_write = sorted({c.author for c in others} - {c.author for c in kept} - set(unchecked))
+    no_write = sorted({c.author for c in others + marked_all if not trusted(c)} - set(unchecked))
     if fallback:
         _say(
             err,
