@@ -38,10 +38,21 @@ class Prior:
     reraised: bool = False  # another prior is a re-raise whose first line links to this one
 
 
+def _reraise_rest(body: str) -> str | None:
+    """What follows RERAISE on the comment's first line after the marker, or None when that line is no re-raise.
+    render puts the line there; the phrase quoted deeper, in the evidence, marks nothing."""
+    for line in body.splitlines():
+        text = line.strip()
+        if not text or (text.startswith("<!--") and text.endswith("-->")):
+            continue
+        return text[len(RERAISE) :] if text.startswith(RERAISE) else None
+    return None
+
+
 def parse_head(body: str) -> tuple[str, str, bool, bool]:
     """Level, claim, whether the comment is a re-raise, and whether the finding was confirmed (agreed, or a facts
     finding without `unconfirmed`), from the first lines of pr-duet's comment."""
-    reraise = RERAISE in body
+    reraise = _reraise_rest(body) is not None
     for line in body.splitlines():
         m = _HEAD.search(line)
         if m:
@@ -62,8 +73,7 @@ def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) ->
     by_id = {c.id: c for c in own_inline}
     reraised: set[int] = set()
     for c in own_inline:
-        rest = c.body.split(RERAISE, 1)[1] if RERAISE in c.body else ""
-        first = (rest.splitlines() or [""])[0]  # a body may end exactly at the marker
+        first = _reraise_rest(c.body) or ""  # a body may end exactly at the marker
         reraised.update(int(m) for m in re.findall(r"discussion_r(\d+)", first) if int(m) in by_id and int(m) != c.id)
     for c in own_inline:
         level, claim, reraise, confirmed = parse_head(c.body)

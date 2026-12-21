@@ -111,6 +111,24 @@ def test_build_marks_a_prior_that_a_reraise_links_to():
 
 
 def test_build_survives_a_body_that_ends_at_the_reraise_marker():
-    body = "> **P0.** x\nRaised again after the author declined it"
+    body = "Raised again after the author declined it"
     c = PRComment(kind="inline", id=1, author="me", body=body, created_at="t", path="a.py", line=3)
     assert [p.reraise for p in build([c], [], "https://github.com/o/r/pull/7")] == [True]
+
+
+def test_parse_head_reraise_only_from_the_first_line():
+    quoted = (
+        "> [!CAUTION]\n> **P0.** Token leaks.\n\nThe old comment said: Raised again after the author declined it: x"
+    )
+    assert parse_head(quoted) == ("P0", "Token leaks.", False, True)
+    marked = "<!-- pr-duet:C1 status=agreed level=P0 -->\nRaised again after the author declined it: x\n> **P0.** T."
+    assert parse_head(marked)[2] is True
+
+
+def test_build_ignores_a_reraise_phrase_quoted_in_the_evidence():
+    url = "https://github.com/o/r/pull/7"
+    g1 = PRComment(kind="inline", id=1, author="me", body="> **P1.** Old.", created_at="t", path="a.py", line=3)
+    body = f"> **P1.** New.\n\nSee: Raised again after the author declined it: {url}#discussion_r1"
+    g2 = PRComment(kind="inline", id=2, author="me", body=body, created_at="t", path="a.py", line=3)
+    priors = {p.id: p for p in build([g1, g2], [], url)}
+    assert not priors["G2"].reraise and not priors["G1"].reraised
