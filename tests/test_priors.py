@@ -1,0 +1,97 @@
+import pytest
+
+from pr_duet.forge import PRComment
+from pr_duet.priors import build, parse_head
+from pr_duet.protocol import Finding, Verdict
+from pr_duet.render import render_comment
+from pr_duet.state import FindingState
+
+
+def test_parse_head_facts_p2():
+    body = "> [!NOTE]\n> **P2.** Slack reports IPs…\n\nevidence"
+    assert parse_head(body) == ("P2", "Slack reports IPs…", False, True)
+
+
+def test_parse_head_unconfirmed_p1():
+    assert parse_head("> [!WARNING]\n> **P1, unconfirmed.** Retry never stops.") == (
+        "P1",
+        "Retry never stops.",
+        False,
+        False,
+    )
+
+
+def test_parse_head_preexisting():
+    assert parse_head("> [!NOTE]\n> **P2, pre-existing.** Old bug.") == ("P2", "Old bug.", False, True)
+
+
+def test_parse_head_full_style_with_marker():
+    body = (
+        "<!-- pr-duet:C1 status=disputed level=P1 -->\n> [!WARNING]\n"
+        "> **P1, disputed.** Claude holds it, Codex refuted it. The loop never ends.\n\nevidence"
+    )
+    assert parse_head(body) == ("P1", "The loop never ends.", False, False)
+    agreed = (
+        "<!-- pr-duet:C2 status=agreed level=P2 -->\n> [!NOTE]\n"
+        "> **P2, agreed by both reviewers** (found by Claude, confirmed by Codex). Wrong key.\n"
+    )
+    assert parse_head(agreed) == ("P2", "Wrong key.", False, True)
+
+
+def test_parse_head_reraise_flag():
+    body = "Raised again after the author declined it: https://x/y#discussion_r5\n\n> **P0.** Token leaks."
+    assert parse_head(body) == ("P0", "Token leaks.", True, True)
+
+
+def test_parse_head_unparseable():
+    assert parse_head("\n> some free text\nmore") == ("?", "some free text", False, False)
+    assert parse_head("") == ("?", "", False, False)
+
+
+@pytest.mark.parametrize("status,verdict", [("agreed", None), ("disputed", "refute"), ("disputed", None)])
+def test_parse_head_reads_what_render_writes(status, verdict):
+    f = Finding(
+        id="C1",
+        severity="blocking",
+        axis="correctness",
+        file="a.py",
+        line_start=1,
+        line_end=1,
+        claim="Loop  never\nends.",
+        evidence="e",
+        recommendation="r",
+        confidence=0.9,
+    )
+    fs = FindingState(finding=f, side="claude", round_found=1, original_severity="blocking", status=status)
+    if verdict:
+        fs.last_verdict = Verdict(id="C1", verdict=verdict, duplicate_of=None, severity=None, reason="no", evidence="x")
+    for style in ("full", "facts"):
+        level, claim, reraise, confirmed = parse_head(render_comment(fs, style=style))
+        assert (level, claim, reraise) == ("P1", "Loop never ends.", False)
+        assert confirmed == (status == "agreed")
+
+
+def _c(id, thread=None, created_at="2026-12-01T00:00:00Z", body="x", author="lead", **kw):
+    kw.setdefault("line", 3)
+    return PRComment("inline", id, author, body, created_at, path="a.py", thread=thread or id, **kw)
+
+
+def test_build_attaches_thread_replies_in_order():
+    own = [
+        _c(10, author="me", body="> **P2.** First.", resolved=True),
+        _c(20, author="me", line=None, body="> **P1, unconfirmed.** Second."),
+    ]
+    other = _c(21, thread=20, created_at="2026-12-01T00:00:00Z")
+    replies = [
+        _c(12, thread=10, created_at="2026-12-03T00:00:00Z", body="later"),
+        _c(11, thread=10, created_at="2026-12-02T00:00:00Z", body="earlier"),
+        other,
+    ]
+    priors = build(own, replies, "https://github.com/o/r/pull/7")
+    assert [p.id for p in priors] == ["G10", "G20"]
+    assert [r.body for r in priors[0].replies] == ["earlier", "later"]
+    assert priors[0].comment_id == 10 and priors[0].level == "P2" and priors[0].claim == "First."
+    assert priors[0].resolved is True and priors[0].status == "open" and priors[0].reply_excerpt == ""
+    assert priors[0].url == "https://github.com/o/r/pull/7#discussion_r10"
+    assert priors[1].line == "outdated" and priors[1].level == "P1" and priors[1].confirmed is False
+    assert [r.id for r in priors[1].replies] == [21]

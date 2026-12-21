@@ -1,0 +1,80 @@
+"""pr-duet's own earlier inline comments ("priors") and the thread replies under them.
+
+A rerun on a new head must not post again what the author already answered. Each inline comment of a pr-duet
+review becomes a prior with the id `G<comment id>`; the replies by people with write access travel with it, so the
+reviewers can tell a fixed finding from a declined one. How the reviewers and the orchestrator settle a prior is in
+`docs/review-protocol.md`, section "Earlier pr-duet findings"."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from .forge import PRComment
+
+RERAISE = "Raised again after the author declined it"
+# `**P2.** claim` (facts), `**P1, unconfirmed.** claim`, `**P2, pre-existing.** claim` and, in the full style,
+# `**P1, agreed by both reviewers** (found by ...). claim` / `**P1, disputed.** X holds it, Y refuted it. claim`
+_HEAD = re.compile(r"\*\*(P[0-2])(?:,\s*([^*]*?))?\.?\*\*[ \t]*(.*)")
+# what the full style puts between the tag and the claim
+_LEAD = re.compile(r"^(?:\(found by [^)]*\)|\S+ holds it, [^.]*?)\.\s+")
+
+
+@dataclass
+class Prior:
+    id: str  # "G<comment id>"
+    comment_id: int
+    path: str
+    line: int | str | None  # "outdated" when the line is no longer in the diff, "file" for a whole-file comment
+    level: str  # "P0" | "P1" | "P2" | "?"
+    claim: str
+    reraise: bool
+    confirmed: bool
+    resolved: bool | None
+    url: str
+    replies: list[PRComment] = field(default_factory=list)
+    status: str = "open"
+    reply_excerpt: str = ""
+
+
+def parse_head(body: str) -> tuple[str, str, bool, bool]:
+    """Level, claim, whether the comment is a re-raise, and whether the finding was confirmed (agreed, or a facts
+    finding without `unconfirmed`), from the first lines of pr-duet's comment."""
+    reraise = RERAISE in body
+    for line in body.splitlines():
+        m = _HEAD.search(line)
+        if m:
+            words = (m.group(2) or "").lower()
+            confirmed = "unconfirmed" not in words and "disputed" not in words
+            claim = m.group(3).strip()
+            return m.group(1), _LEAD.sub("", claim, count=1).strip(), reraise, confirmed
+    for line in body.splitlines():
+        text = line.strip().lstrip(">").strip()
+        if text and not (text.startswith("<!--") and text.endswith("-->")):
+            return "?", text, reraise, False
+    return "?", "", reraise, False
+
+
+def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) -> list[Prior]:
+    """A prior per own inline comment, in the order given, with the replies of its thread by `created_at`."""
+    out = []
+    for c in own_inline:
+        level, claim, reraise, confirmed = parse_head(c.body)
+        line = "file" if c.file_level else c.line if c.line is not None else "outdated"
+        thread = sorted((r for r in replies if r.thread == c.id), key=lambda r: (r.created_at, r.id))
+        out.append(
+            Prior(
+                id=f"G{c.id}",
+                comment_id=c.id,
+                path=c.path,
+                line=line,
+                level=level,
+                claim=claim,
+                reraise=reraise,
+                confirmed=confirmed,
+                resolved=c.resolved,
+                url=f"{pr_url}#discussion_r{c.id}",
+                replies=thread,
+            )
+        )
+    return out

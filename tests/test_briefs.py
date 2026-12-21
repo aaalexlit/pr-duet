@@ -18,6 +18,7 @@ from pr_duet.briefs import (
     ticket_ids,
 )
 from pr_duet.forge import PRComment
+from pr_duet.priors import Prior
 from pr_duet.protocol import CrossDoc, Finding, Response, Verdict
 from pr_duet.state import ReviewState
 
@@ -541,3 +542,53 @@ def test_existing_comments_keep_their_chronology():
     assert '"created_at": "2026-11-02T10:00:00Z", "body": "Fixed the leak."' in one
     assert "no later comment (by `created_at`)" in one
     assert "left out for length" not in one
+
+
+def _prior(cid, replies=(), **kw):
+    base = dict(
+        id=f"G{cid}",
+        comment_id=cid,
+        path="a.py",
+        line=7,
+        level="P2",
+        claim="Slack reports IPs.",
+        reraise=False,
+        confirmed=True,
+        resolved=False,
+        url=f"https://github.com/o/r/pull/7#discussion_r{cid}",
+        replies=list(replies),
+    )
+    base.update(kw)
+    return Prior(**base)
+
+
+def test_round1_brief_lists_priors_with_rule():
+    reply = _c("inline", 31, "Accepted, IPs are fine here.", author="dev", path="a.py", line=7, thread=30)
+    text = round1_brief(ctx(priors=[_prior(30, [reply])]))
+    assert "## Earlier pr-duet findings" in text and "settled" in text and "repeats" in text
+    block = text.split("<pr_priors>\n", 1)[1].split("\n</pr_priors>", 1)[0]
+    [item] = [json.loads(line) for line in block.splitlines()]
+    assert item == {
+        "id": "G30",
+        "path": "a.py",
+        "line": 7,
+        "level": "P2",
+        "claim": "Slack reports IPs.",
+        "resolved": False,
+        "replies": [{"author": "dev", "created_at": reply.created_at, "body": "Accepted, IPs are fine here."}],
+    }
+    assert text.index("## Earlier pr-duet findings") < text.index("## Tools and limits")
+
+
+def test_round1_brief_without_priors_has_no_section():
+    text = round1_brief(ctx())
+    assert "Earlier pr-duet findings" not in text and "<pr_priors>" not in text
+
+
+def test_priors_are_capped_and_sanitized():
+    big = _c("inline", 41, "y" * (COMMENT_LIMIT + 50) + " tail", author="dev", thread=40)
+    hidden = _prior(50, claim="Visible <!-- hidden --> claim")
+    many = [_prior(100 + i, claim="c" * 300) for i in range(COMMENTS_LIMIT // 300 + 5)]
+    text = round1_brief(ctx(priors=[_prior(40, [big]), hidden, *many]))
+    assert "hidden" not in text.split("## Earlier pr-duet findings", 1)[1]
+    assert "[cut]" in text and "priors were left out" in text

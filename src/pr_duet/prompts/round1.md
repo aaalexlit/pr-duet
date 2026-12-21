@@ -15,7 +15,7 @@ PR body (first 6000 characters):
 $body
 </pr_body>
 
-$cut_note$directions$comments## Tools and limits
+$cut_note$directions$comments$priors## Tools and limits
 
 $tools_note
 

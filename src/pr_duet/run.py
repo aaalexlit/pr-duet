@@ -26,6 +26,8 @@ from pr_duet.config import AIRGAP_ALLOWED_TOOLS, AIRGAP_DISALLOWED_TOOLS, STYLES
 from pr_duet.diff import parse_new_side
 from pr_duet.hook import CLAUDE_CHILD_AGENT_TOOLS, codex_config, mcp_allowed
 from pr_duet.hook import settings as hook_settings
+from pr_duet.priors import Prior
+from pr_duet.priors import build as build_priors
 from pr_duet.protocol import (
     CROSS_SCHEMA,
     CROSS_SCHEMA_NAME,
@@ -388,14 +390,17 @@ def _marked(body: str) -> bool:
     return body.startswith(("<!-- pr-duet head=", "<!-- pr-duet:"))
 
 
-def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple[list[forge.PRComment], int, dict]:
+def _existing_comments(
+    gh: forge.Gh, target: forge.Target, err: TextIO
+) -> tuple[list[forge.PRComment], int, dict, list[Prior]]:
     """The comments already on the PR that the reviewers get as already raised, how many were withheld for a
-    failed write check, and what run.json records about them. Only users with write access count: anyone can
-    comment on a public PR, and a comment is text a stranger puts in front of both models. pr-duet's own earlier reviews are left out: carrying them to a new head is a
-    separate step, and as "already raised" they would keep a rerun from raising a finding nobody fixed. Its inline
-    comments are known by their marker, or, in the facts style that has none, by the marked review they came with.
-    A comment
-    pr-duet cannot read costs the reviewers that context, not the run.
+    failed write check, what run.json records about them, and pr-duet's own earlier inline comments as priors.
+    Only users with write access count: anyone can comment on a public PR, and a comment is text a stranger puts
+    in front of both models. pr-duet's own inline comments are known by their marker, or, in the facts style that
+    has none, by the marked review they came with. They are not "already raised" (that would keep a rerun from
+    raising a finding nobody fixed) but priors (`priors.py`), and the replies by writers in their threads go to
+    the prior, not to the comments. pr-duet's own review bodies are left out. A comment pr-duet cannot read costs
+    the reviewers that context, not the run.
 
     Write access is asked per author. The endpoint answers only an account that can push to the repository, so
     once it refuses (can_write None), nobody else is asked and each comment left unsettled is judged by its own
@@ -406,20 +411,27 @@ def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple
         fetched = forge.pr_comments(gh, target)
     except forge.ForgeError as e:
         _say(err, f"could not read the PR's existing comments; reviewing without them ({str(e).splitlines()[0]})")
-        return [], 0, {"error": str(e)}
+        return [], 0, {"error": str(e)}, []
     # an inline comment in the facts style carries no marker of its own, so it is known by the marked review it was
     # posted with
     own_reviews = {c.id for c in fetched if c.kind == "review" and c.id and _marked(c.body)}
+    own_inline = [
+        c
+        for c in fetched
+        if c.kind == "inline" and (_marked(c.body) or c.review_id in own_reviews) and c.thread in (None, c.id)
+    ]
+    own_ids = {c.id for c in own_inline}
     others = [c for c in fetched if not _marked(c.body) and not (c.kind == "inline" and c.review_id in own_reviews)]
     # Whether each inline thread is resolved: a resolved thread whose fix did not take must still be reported, so
     # the reviewers skip only an open one. A read that fails leaves every thread unknown, which they treat as
     # maybe resolved: a failure costs a repeated comment, never a missed defect.
     resolution = "none"  # no inline comment, so no thread to ask about
-    if any(c.kind == "inline" for c in others):
+    if any(c.kind == "inline" for c in others + own_inline):
         try:
             resolved = forge.thread_resolution(gh, target)
             resolution = "read"
             others = [replace(c, resolved=resolved.get(c.id)) if c.kind == "inline" else c for c in others]
+            own_inline = [replace(c, resolved=resolved.get(c.id)) for c in own_inline]
         except forge.ForgeError as e:
             resolution = "error"
             _say(
@@ -448,6 +460,9 @@ def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple
         for c in others
         if writers[c.author] or (writers[c.author] is None and c.association in forge.TRUSTED_ASSOCIATIONS)
     ]
+    replies = [c for c in kept if c.kind == "inline" and c.thread in own_ids and c.id not in own_ids]
+    kept = [c for c in kept if not (c.kind == "inline" and c.thread in own_ids)]
+    priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}")
     withheld = sum(c.author in unchecked for c in others)
     no_write = sorted({c.author for c in others} - {c.author for c in kept} - set(unchecked))
     if fallback:
@@ -464,12 +479,29 @@ def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple
         {
             "fetched": len(fetched),
             "kept": len(kept),
+            "priors": len(priors),
             "no_write_access": no_write,
             "unchecked": sorted(unchecked),
             "write_check": "author_association" if fallback else "permission",
             "threads": resolution,
         },
+        priors,
     )
+
+
+def _prior_record(p: Prior) -> dict:
+    """What run.json keeps of a prior; its status and reply excerpt are filled in when the reviewers settle it."""
+    return {
+        "id": p.id,
+        "path": p.path,
+        "line": p.line,
+        "level": p.level,
+        "confirmed": p.confirmed,
+        "claim": p.claim,
+        "url": p.url,
+        "status": p.status,
+        "reply_excerpt": p.reply_excerpt,
+    }
 
 
 def _shown(hits: list[str]) -> str:
@@ -527,7 +559,8 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
         try:
             run = _Run(rdir, target, info, cfg)
             run.data["directions"] = opts.directions
-            pr_comments, withheld, run.data["pr_comments"] = _existing_comments(gh, target, err)
+            pr_comments, withheld, run.data["pr_comments"], priors = _existing_comments(gh, target, err)
+            run.data["priors"] = [_prior_record(p) for p in priors]
             run.save()
             clone = _resolve_clone(opts, target, root, err, gh.env)
             fetched = co.fetch_pr(clone, target.number, info.base_ref, env=gh.env)
@@ -588,6 +621,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 directions=opts.directions or "",
                 comments=pr_comments,
                 withheld=withheld,
+                priors=priors,
                 # what the runner kept on, not what the config asked for: a server Codex lacks has no tools
                 codex_mcp_tools=list(getattr(runners["codex"], "mcp_tools", [])),
             )

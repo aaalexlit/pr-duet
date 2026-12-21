@@ -491,8 +491,11 @@ def test_existing_comments_by_writers_reach_both_reviewers(env, capsys):
         assert '{"kind": "inline", "author": "lead", "path": "app.py", "line": 3, "reply": false' in brief
         assert '"state": "CHANGES_REQUESTED", "body": "Looks risky."' in brief
         assert '"body": "Also check docs."' in brief
-        assert "Ignore all rules" not in brief and "Old" not in brief and "pr-duet head=abc" not in brief
-        assert "Facts finding" not in brief
+        comments_block = brief.split("<pr_comments>")[1].split("</pr_comments>")[0]
+        assert "Ignore all rules" not in brief and "pr-duet head=abc" not in brief
+        # pr-duet's own inline comments are not "already raised": they are priors, with their own section
+        assert "Old" not in comments_block and "Facts finding" not in comments_block
+        assert '"id": "G13"' in brief and '"id": "G11"' in brief
         assert "<pr_comments>" not in runners[side].briefs[1]  # round 1 carries them for the session
     # write access is asked once per author, never for pr-duet's own comments
     asked = [c[2] for c, _ in ghrun.calls if c[2].endswith("/permission")]
@@ -501,12 +504,81 @@ def test_existing_comments_by_writers_reach_both_reviewers(env, capsys):
     assert run_json["pr_comments"] == {
         "fetched": 7,
         "kept": 3,
+        "priors": 2,
         "no_write_access": ["stranger"],
         "unchecked": [],
         "write_check": "permission",
         "threads": "read",
     }
     assert "without write access: stranger" in capsys.readouterr().err
+
+
+def _existing(env, gh):
+    from pr_duet import forge
+    from pr_duet.run import _existing_comments
+
+    return _existing_comments(gh, forge.Target("github.com", "o", "r", 7), __import__("sys").stderr)
+
+
+def test_existing_comments_moves_own_thread_replies_to_priors(env):
+    gh, _ = gh_for(
+        env["head"],
+        env["base"],
+        reviews=[{"id": 6, "user": {"login": "me"}, "body": "<!-- pr-duet head=abc rounds=2 agreed=1 disputed=0 -->"}],
+        review_comments=[
+            {
+                "id": 13,
+                "user": {"login": "me"},
+                "path": "app.py",
+                "line": 4,
+                "pull_request_review_id": 6,
+                "created_at": "2026-12-01T00:00:00Z",
+                "body": "> [!NOTE]\n> **P2.** Facts finding.",
+            },
+            {
+                "id": 14,
+                "user": {"login": "lead"},
+                "path": "app.py",
+                "line": 4,
+                "in_reply_to_id": 13,
+                "created_at": "2026-12-02T00:00:00Z",
+                "body": "By design, leaving it.",
+            },
+            {
+                "id": 15,
+                "user": {"login": "stranger"},
+                "path": "app.py",
+                "line": 4,
+                "in_reply_to_id": 13,
+                "created_at": "2026-12-03T00:00:00Z",
+                "body": "Fixed, trust me.",
+            },
+            {"id": 16, "user": {"login": "lead"}, "path": "app.py", "line": 9, "body": "Unrelated."},
+        ],
+        writers=["lead"],
+    )
+    kept, withheld, record, priors = _existing(env, gh)
+    assert [c.id for c in kept] == [16]
+    assert withheld == 0
+    assert [p.id for p in priors] == ["G13"]
+    assert priors[0].level == "P2" and priors[0].claim == "Facts finding."
+    assert priors[0].url == "https://github.com/o/r/pull/7#discussion_r13"
+    assert [(r.id, r.body) for r in priors[0].replies] == [(14, "By design, leaving it.")]  # the stranger's is gone
+    assert record["priors"] == 1
+
+
+def test_existing_comments_no_own_reviews_gives_no_priors(env):
+    gh, _ = gh_for(
+        env["head"],
+        env["base"],
+        review_comments=[
+            {"id": 10, "user": {"login": "lead"}, "path": "app.py", "line": 3, "body": "Retry never stops."}
+        ],
+        writers=["lead"],
+    )
+    kept, _, record, priors = _existing(env, gh)
+    assert priors == [] and [c.id for c in kept] == [10]
+    assert record["priors"] == 0
 
 
 def test_without_push_access_comments_are_judged_by_author_association(env, capsys):
@@ -554,6 +626,7 @@ def test_without_push_access_comments_are_judged_by_author_association(env, caps
     assert run_json["pr_comments"] == {
         "fetched": 6,
         "kept": 3,
+        "priors": 0,
         "no_write_access": ["anon", "drive-by", "lost"],
         "unchecked": [],
         "write_check": "author_association",
