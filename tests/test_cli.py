@@ -480,6 +480,19 @@ def test_interrupt_through_the_cli_is_a_failure_exit(world, capsys, monkeypatch)
     assert capsys.readouterr().err.count("interrupted") == 2
 
 
+def test_post_followups_flag_and_its_exclusion(world, capsys):
+    assert main(base_args(world, "--dry-run")) == 0
+    capsys.readouterr()
+    url = "https://github.com/o/r/pull/7"
+    assert main(["post", url, "--out-dir", str(world["cache"]), "--followups", "--blocking-only"]) == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+    assert main(["post", url, "--out-dir", str(world["cache"]), "--followups", "--force"]) == 0
+    posted = [json.loads(line) for line in (world["fake"] / "posted.jsonl").read_text().splitlines()]
+    assert len(posted) == 1 and posted[0]["body"].splitlines()[1].startswith("No follow-ups at")
+    run_dir = next((world["cache"] / "github.com" / "o__r" / "7").iterdir())
+    assert json.loads((run_dir / "dry-run.json").read_text())["post"]["followups"] is True
+
+
 def test_post_blocking_only_flag(world, capsys):
     assert main(base_args(world, "--dry-run")) == 0
     capsys.readouterr()

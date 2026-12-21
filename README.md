@@ -96,6 +96,7 @@ pr-duet review <url> --since <sha>                                           # r
 pr-duet post <url> --event approve                                           # post the review the last --dry-run printed, unchanged
 pr-duet post <url> --event comment --style full                              # or the dry run's other style
 pr-duet post <url> --event comment --blocking-only                           # only the agreed P0 and P1 findings; says the rest was left out
+pr-duet post <url> --event comment --followups --force                      # then the rest: what --blocking-only left out
 pr-duet show <url>                                                           # last run's review and finding states
 ```
 

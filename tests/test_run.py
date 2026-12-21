@@ -2235,6 +2235,59 @@ def test_post_blocking_only_missing_variant_aborts(env, capsys):
     assert ghrun.posted() == []
 
 
+def test_dry_run_saves_a_followups_variant_per_style(env):
+    from pr_duet.config import STYLES
+
+    gh, _ = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    for name in ("dry-run.json", "run.json"):
+        data = json.loads((run_dir_of(env) / name).read_text())
+        assert set(data["followups"]) == set(STYLES)
+        for style in STYLES:
+            variant = data["followups"][style]
+            assert set(variant) == {"body", "comments", "in_body"}
+            full = {(c["path"], c["line"], c["body"]) for c in data["styles"][style]["comments"]}
+            only = {(c["path"], c["line"], c["body"]) for c in data["blocking_only"][style]["comments"]}
+            ups = {(c["path"], c["line"], c["body"]) for c in variant["comments"]}
+            assert ups and ups < full and not ups & only and ups | only == full
+            assert "X1 claim" not in variant["body"] and "C1 claim" not in variant["body"]
+
+
+def test_post_followups_posts_the_variant(env, capsys):
+    gh, ghrun = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    assert post(post_opts(env, blocking_only=True), env["cfg"], gh=gh) == EXIT_OK
+    assert post(post_opts(env, followups=True, force=True), env["cfg"], gh=gh) == EXIT_OK
+    posted = ghrun.posted()[1]
+    data = json.loads((run_dir_of(env) / "dry-run.json").read_text())
+    assert posted["event"] == "COMMENT" and posted["body"] == data["followups"]["full"]["body"]
+    assert ["X1 claim" in c["body"] for c in posted["comments"]] == [True]
+    assert data["post"]["followups"] is True and data["post"]["blocking_only"] is False
+    assert post(post_opts(env, followups=True, style="facts", force=True), env["cfg"], gh=gh) == EXIT_OK
+    assert ghrun.posted()[2]["body"] == data["followups"]["facts"]["body"]
+
+
+def test_post_followups_with_blocking_only_aborts(env, capsys):
+    gh, ghrun = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    assert post(post_opts(env, followups=True, blocking_only=True), env["cfg"], gh=gh) == EXIT_USAGE
+    assert "--followups and --blocking-only cannot be combined" in capsys.readouterr().err
+    assert ghrun.posted() == []
+
+
+def test_post_followups_missing_variant_aborts(env, capsys):
+    gh, ghrun = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    saved = run_dir_of(env) / "dry-run.json"
+    data = json.loads(saved.read_text())
+    del data["followups"]  # a dry run saved by an older pr-duet
+    saved.write_text(json.dumps(data))
+    assert post(post_opts(env, followups=True), env["cfg"], gh=gh) == EXIT_FAIL
+    err = capsys.readouterr().err
+    assert f"the dry run of head {env['head'][:12]} saved no follow-ups review; run the review again" in err
+    assert ghrun.posted() == []
+
+
 def test_post_comment_on_clean_posts_note(env, capsys):
     gh, ghrun = gh_for(env["head"], env["base"], author="them")
     _, factory = make_runners([findings_doc("claude", [])], [findings_doc("codex", [])])

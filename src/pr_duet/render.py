@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from pr_duet.diff import DiffMap, anchor
 from pr_duet.forge import marker
-from pr_duet.priors import RERAISE
+from pr_duet.priors import RERAISE, Prior
 from pr_duet.state import FindingState, ReviewState
 
 ALERT = {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
@@ -151,30 +151,16 @@ def _clean_note(state: ReviewState, meta: RenderMeta, omitted: int) -> str:
     return note
 
 
-def render_review(
-    state: ReviewState, dm: DiffMap, meta: RenderMeta, style: str = "full", blocking_only: bool = False
-) -> Rendered:
-    posted = state.posted()
-    omitted = 0
-    if blocking_only:  # a review that only says what blocks: agreed, introduced P0 and P1
-        keep = [fs for fs in posted if fs.status == "agreed" and not fs.pre_existing and fs.level in ("P0", "P1")]
-        omitted = len(posted) - len(keep)
-        posted = keep
-    carried = state.carried()  # earlier confirmed blockers still open: they block in every variant
-    n_agreed = sum(1 for fs in posted if fs.status == "agreed")
-    n_disputed = len(posted) - n_agreed
-    head_marker = marker(meta.head, meta.rounds, n_agreed, n_disputed)
-    if not posted and not carried:
-        return Rendered(f"{head_marker}\n{_clean_note(state, meta, omitted)}\n")
-    counts = state.counts()
-    introduced = [fs for fs in posted if not fs.pre_existing]
-    pre_existing = [fs for fs in posted if fs.pre_existing]
-    # P0 to P2 count what this PR did; a defect already at base is counted, listed and explained apart from them
-    by_level = {"P0": 0, "P1": 0, "P2": 0}
-    for fs in introduced:
-        by_level[fs.level] += 1
-    for p in carried:
-        by_level[p.level] += 1
+def _blocking(fs: FindingState) -> bool:
+    """What the blocking-only variant keeps: agreed, introduced P0 and P1."""
+    return fs.status == "agreed" and not fs.pre_existing and fs.level in ("P0", "P1")
+
+
+def _place(
+    state: ReviewState, dm: DiffMap, style: str, introduced: list[FindingState]
+) -> tuple[list[dict], list[FindingState], list[tuple[FindingState, str]]]:
+    """Each introduced finding's place: an inline comment, the body (no line to anchor to), or the still-open list.
+    Every variant places a finding the same way, so its comment is the same bytes in each."""
     comments: list[dict] = []
     in_body: list[FindingState] = []
     still_open: list[tuple[FindingState, str]] = []
@@ -193,6 +179,90 @@ def render_review(
             comment["start_line"] = a.start_line
             comment["start_side"] = "RIGHT"
         comments.append(comment)
+    return comments, in_body, still_open
+
+
+def _body_sections(
+    state: ReviewState,
+    style: str,
+    still_open: list[tuple[FindingState, str]],
+    carried: list[Prior],
+    in_body: list[FindingState],
+    pre_existing: list[FindingState],
+) -> list[str]:
+    """The sections under the list: still open from earlier reviews, findings outside the diff, pre-existing."""
+    lines: list[str] = []
+    if still_open or carried:
+        lines += ["", "### Still open from earlier reviews", ""]
+        lines += [f"- {fs.level} {_safe(_one_line(fs.finding.claim))} \u2014 earlier: {url}" for fs, url in still_open]
+        lines += [f"- {p.level} {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}" for p in carried]
+    if in_body:
+        lines += ["", "### Findings outside the diff", ""]
+        for fs in in_body:
+            note = "no changed line in this file to anchor to"
+            lines += [render_comment(fs, note, style, _reraise_url(state, fs)), ""]
+    if pre_existing:
+        lines += ["", "### Pre-existing issues", "", PRE_EXISTING_NOTE, ""]
+        for fs in pre_existing:
+            lines += [render_comment(fs, style=style), ""]
+    return lines
+
+
+def _render_followups(
+    state: ReviewState, dm: DiffMap, meta: RenderMeta, style: str, followups: list[FindingState]
+) -> Rendered:
+    """What the blocking-only variant left out, to post after it: the same inline comments as the full variant,
+    under a short heading and the body-only sections. No table and no blocking line: none of it blocks."""
+    n_agreed = sum(1 for fs in followups if fs.status == "agreed")
+    head_marker = marker(meta.head, meta.rounds, n_agreed, len(followups) - n_agreed)
+    sha = f"`{meta.head[:7]}`"
+    if not followups:
+        return Rendered(f"{head_marker}\nNo follow-ups at {sha}.\n")
+    introduced = [fs for fs in followups if not fs.pre_existing]
+    pre_existing = [fs for fs in followups if fs.pre_existing]
+    comments, in_body, still_open = _place(state, dm, style, introduced)
+    lines = [head_marker, f"Follow-ups: non-blocking suggestions from the review at {sha}."]
+    lines += _body_sections(state, style, still_open, [], in_body, pre_existing)
+    ids = [fs.finding.id for fs in in_body + pre_existing]
+    return Rendered("\n".join(lines).rstrip() + "\n", comments, ids)
+
+
+def render_review(
+    state: ReviewState,
+    dm: DiffMap,
+    meta: RenderMeta,
+    style: str = "full",
+    blocking_only: bool = False,
+    followups: bool = False,
+) -> Rendered:
+    """The review in `style`. `blocking_only`: only what blocks, with a line saying the rest was left out.
+    `followups`: only that rest (docs/rendering.md). The two are exclusive."""
+    if blocking_only and followups:
+        raise ValueError("blocking_only and followups are exclusive")
+    posted = state.posted()
+    if followups:
+        return _render_followups(state, dm, meta, style, [fs for fs in posted if not _blocking(fs)])
+    omitted = 0
+    if blocking_only:  # a review that only says what blocks: agreed, introduced P0 and P1
+        keep = [fs for fs in posted if _blocking(fs)]
+        omitted = len(posted) - len(keep)
+        posted = keep
+    carried = state.carried()  # earlier confirmed blockers still open: they block in every variant
+    n_agreed = sum(1 for fs in posted if fs.status == "agreed")
+    n_disputed = len(posted) - n_agreed
+    head_marker = marker(meta.head, meta.rounds, n_agreed, n_disputed)
+    if not posted and not carried:
+        return Rendered(f"{head_marker}\n{_clean_note(state, meta, omitted)}\n")
+    counts = state.counts()
+    introduced = [fs for fs in posted if not fs.pre_existing]
+    pre_existing = [fs for fs in posted if fs.pre_existing]
+    # P0 to P2 count what this PR did; a defect already at base is counted, listed and explained apart from them
+    by_level = {"P0": 0, "P1": 0, "P2": 0}
+    for fs in introduced:
+        by_level[fs.level] += 1
+    for p in carried:
+        by_level[p.level] += 1
+    comments, in_body, still_open = _place(state, dm, style, introduced)
 
     facts = style == "facts"
     rounds_word = "round" if meta.rounds == 1 else "rounds"
@@ -226,19 +296,7 @@ def render_review(
     lines += ["", BLOCKING_LINE.format(word="unconfirmed" if facts else "disputed")]
     if omitted:
         lines += ["", _not_posted(omitted)]
-    if still_open or carried:
-        lines += ["", "### Still open from earlier reviews", ""]
-        lines += [f"- {fs.level} {_safe(_one_line(fs.finding.claim))} \u2014 earlier: {url}" for fs, url in still_open]
-        lines += [f"- {p.level} {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}" for p in carried]
-    if in_body:
-        lines += ["", "### Findings outside the diff", ""]
-        for fs in in_body:
-            note = "no changed line in this file to anchor to"
-            lines += [render_comment(fs, note, style, _reraise_url(state, fs)), ""]
-    if pre_existing:
-        lines += ["", "### Pre-existing issues", "", PRE_EXISTING_NOTE, ""]
-        for fs in pre_existing:
-            lines += [render_comment(fs, style=style), ""]
+    lines += _body_sections(state, style, still_open, carried, in_body, pre_existing)
     ids = [fs.finding.id for fs in in_body + pre_existing]
     return Rendered("\n".join(lines).rstrip() + "\n", comments, ids)
 

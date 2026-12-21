@@ -559,3 +559,57 @@ def test_a_carried_blocker_follows_the_finding_based_still_open_lines():
         f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9",
     ]
     assert "| P1 | 1 |" in out.body and "| P2 | 1 |" in out.body
+
+
+def _keys(comments):
+    return {(c["path"], c["line"], c["body"]) for c in comments}
+
+
+def test_followups_are_the_complement_of_blocking_only():
+    st = build_state()  # C1 agreed P0 (inline), X2 agreed P1 (outside the diff), C2 disputed P2 (inline)
+    for style in ("full", "facts"):
+        full = render_review(st, diffmap(), RenderMeta(HEAD, 4), style=style)
+        only = render_review(st, diffmap(), RenderMeta(HEAD, 4), style=style, blocking_only=True)
+        ups = render_review(st, diffmap(), RenderMeta(HEAD, 4), style=style, followups=True)
+        assert _keys(ups.comments) and _keys(ups.comments) <= _keys(full.comments)
+        assert not _keys(ups.comments) & _keys(only.comments)
+        assert _keys(ups.comments) | _keys(only.comments) == _keys(full.comments)
+        lines = ups.body.splitlines()
+        assert lines[0].startswith(f"<!-- pr-duet head={HEAD} ")
+        assert lines[1] == f"Follow-ups: non-blocking suggestions from the review at `{HEAD[:7]}`."
+        assert "| Level |" not in ups.body and "block merging" not in ups.body and "gone.py" not in ups.body
+        assert ups.in_body == []
+
+
+def test_followups_hold_the_body_only_sections_of_their_findings():
+    st = carried_state(
+        [
+            finding("C1", claim="Blocking."),
+            finding("C2", file="gone.py", start=1, end=1, severity="non-blocking", claim="Nowhere."),
+            finding("C3", severity="non-blocking", origin="pre-existing", claim="Was there."),
+            finding("C4", start=4, end=4, severity="non-blocking", claim="Old one."),
+        ]
+    )
+    st.priors["G7"] = mk_prior(7, "open", line=4)
+    st.findings["C4"].finding.repeats = "G7"
+    ups = render_review(st, diffmap(), RenderMeta(HEAD, 1), followups=True)
+    assert ups.comments == [] and "Blocking." not in ups.body
+    assert f"- P2 Old one. \u2014 earlier: {PR_URL}#discussion_r7" in ups.body
+    assert "discussion_r9" not in ups.body  # the carried blocker belongs to the blocking review
+    assert "### Findings outside the diff" in ups.body and "Nowhere." in ups.body
+    assert "### Pre-existing issues" in ups.body and "Was there." in ups.body
+    assert ups.in_body == ["C2", "C3"]
+
+
+def test_followups_with_nothing_left_out_is_a_note():
+    st = agreed_state([finding("C1")])
+    ups = render_review(st, diffmap(), RenderMeta(HEAD, 1), style="facts", followups=True)
+    assert ups.body.splitlines()[1:] == [f"No follow-ups at `{HEAD[:7]}`."] and ups.comments == []
+    assert ups.body.startswith(f"<!-- pr-duet head={HEAD} ")
+
+
+def test_followups_and_blocking_only_are_exclusive():
+    import pytest
+
+    with pytest.raises(ValueError):
+        render_review(build_state(), diffmap(), RenderMeta(HEAD, 4), blocking_only=True, followups=True)
