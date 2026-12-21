@@ -95,12 +95,14 @@ class RunOptions:
 @dataclass
 class PostOptions:
     """`pr-duet post`: publish the review a `--dry-run` rendered for the PR's current head, as it was printed,
-    or in the other style when `style` names it."""
+    or in the other style when `style` names it. `blocking_only` posts the variant that leaves out what does not
+    block."""
 
     target: str
     event: str | None = None
     style: str | None = None
     force: bool = False
+    blocking_only: bool = False
     out_dir: Path | None = None
     cwd: Path = field(default_factory=Path.cwd)
 
@@ -833,20 +835,26 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 checkout.scope.get("since") if checkout.scope.get("mode") == "delta" else None,
             )
             styles = {}
+            blocking_only = {}  # the same state, map and meta: a comment in both is the same bytes in each
             for s in STYLES:
                 r = render_review(state, dm, meta, s)
                 styles[s] = {"body": r.body, "comments": r.comments, "in_body": r.in_body}
+                b = render_review(state, dm, meta, s, blocking_only=True)
+                blocking_only[s] = {"body": b.body, "comments": b.comments, "in_body": b.in_body}
             rendered = styles[style]
             preview = _preview(rendered["body"], rendered["comments"])
             (rdir / "review.md").write_text(preview)
             run.data["review"] = {**styles[style], "style": style}
             run.data["styles"] = styles
+            run.data["blocking_only"] = blocking_only
             run.data["log"] = state.log
             run.save()
             # A steered reviewer could quote a credential it read in the worktree (a trusted copy, a file the PR
             # adds): the posted review is an outbound channel no sandbox or network setting closes. Same scan as
             # the diff, on the text about to go out in either style; the artifacts above stay for inspection.
-            hits = scan_secrets("\n".join(_preview(v["body"], v["comments"]) for v in styles.values()))
+            hits = scan_secrets(
+                "\n".join(_preview(v["body"], v["comments"]) for v in (*styles.values(), *blocking_only.values()))
+            )
             if hits:
                 # review.md holds the selected style only; a hit only in the other one is in run.json's "styles"
                 where = rdir / "review.md" if scan_secrets(preview) else f'{rdir / "run.json"} under "styles"'
@@ -862,7 +870,11 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 # what `post` publishes, kept apart from run.json: the next run of this head rewrites that from its
                 # start, and its own review, never printed, must not take the place of the one the user read
                 (rdir / "dry-run.json").write_text(
-                    json.dumps({"review": run.data["review"], "styles": styles}, indent=2, default=str)
+                    json.dumps(
+                        {"review": run.data["review"], "styles": styles, "blocking_only": blocking_only},
+                        indent=2,
+                        default=str,
+                    )
                 )
                 return EXIT_OK
 
@@ -887,7 +899,13 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 f"reviewing; nothing posted. This run's review is in {rdir / 'review.md'}",
                 moved="the PR head moved while reviewing; nothing posted. Rerun on the new head",
             )
-            run.data["post"] = {"event": event, "style": style, "url": url, "comments": n_comments}
+            run.data["post"] = {
+                "event": event,
+                "style": style,
+                "blocking_only": False,
+                "url": url,
+                "comments": n_comments,
+            }
             run.data["status"] = "posted"
             run.save()
             print(url or target.url, file=out)
@@ -952,6 +970,13 @@ def _post(opts: PostOptions, cfg: Config, gh: forge.Gh, out: TextIO, err: TextIO
                     f"the dry run of head {info.head_sha[:12]} saved no {opts.style} review; "
                     f"run `pr-duet review {target.url} --dry-run --style {opts.style}`"
                 )
+        style = opts.style or review.get("style")
+        if opts.blocking_only:
+            review = ((data.get("blocking_only") or {}).get(style) or {}) if style else {}
+            if not review.get("body"):
+                raise Abort(
+                    f"the dry run of head {info.head_sha[:12]} saved no blocking-only review; run the review again"
+                )
         lock = rdir / ".lock"
         _take_lock(lock, err)
         try:
@@ -974,7 +999,8 @@ def _post(opts: PostOptions, cfg: Config, gh: forge.Gh, out: TextIO, err: TextIO
             )
             data["post"] = {
                 "event": event,
-                "style": opts.style or review.get("style"),
+                "style": style,
+                "blocking_only": opts.blocking_only,
                 "url": url,
                 "comments": n_comments,
             }

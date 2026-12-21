@@ -478,3 +478,16 @@ def test_interrupt_through_the_cli_is_a_failure_exit(world, capsys, monkeypatch)
     assert main(base_args(world)) == 1
     assert main(["post", "https://github.com/o/r/pull/7", "--out-dir", str(world["cache"])]) == 1
     assert capsys.readouterr().err.count("interrupted") == 2
+
+
+def test_post_blocking_only_flag(world, capsys):
+    assert main(base_args(world, "--dry-run")) == 0
+    capsys.readouterr()
+    url = "https://github.com/o/r/pull/7"
+    assert main(["post", url, "--out-dir", str(world["cache"]), "--blocking-only"]) == 0
+    posted = [json.loads(line) for line in (world["fake"] / "posted.jsonl").read_text().splitlines()]
+    assert len(posted) == 1 and posted[0]["event"] == "COMMENT"
+    run_dir = next((world["cache"] / "github.com" / "o__r" / "7").iterdir())
+    assert json.loads((run_dir / "dry-run.json").read_text())["post"]["blocking_only"] is True
+    for side in ("claude", "codex"):
+        (world["fake"] / f"{side}.calls").unlink(missing_ok=True)

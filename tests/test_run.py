@@ -2102,6 +2102,97 @@ def test_post_style_switches_to_the_other_rendering(env, capsys):
     assert "--style full" in capsys.readouterr().err and len(ghrun.posted()) == 1
 
 
+def _dry_run_with_p2(env, gh):
+    """A dry run with one agreed blocking finding (C1, P1) and one agreed non-blocking one (X1, P2)."""
+    _, factory = make_runners(
+        [findings_doc("claude", [finding("C1")]), cross_doc([confirm("X1")])],
+        [
+            findings_doc("codex", [finding("X1", line=2, severity="non-blocking", axis="tests")]),
+            cross_doc([confirm("C1")]),
+        ],
+    )
+    env["opts"].dry_run = True
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+
+
+def test_dry_run_saves_a_blocking_only_variant_per_style(env):
+    from pr_duet.config import STYLES
+
+    gh, _ = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    for name in ("dry-run.json", "run.json"):
+        data = json.loads((run_dir_of(env) / name).read_text())
+        assert set(data["blocking_only"]) == set(STYLES)
+        for variant in data["blocking_only"].values():
+            assert set(variant) == {"body", "comments", "in_body"}
+    data = json.loads((run_dir_of(env) / "dry-run.json").read_text())
+    for style in STYLES:
+        full = {(c["path"], c["line"], c["body"]) for c in data["styles"][style]["comments"]}
+        only = {(c["path"], c["line"], c["body"]) for c in data["blocking_only"][style]["comments"]}
+        assert only and only < full  # the P1 comment, byte for byte; the P2 one is left out
+        assert "X1 claim" not in data["blocking_only"][style]["body"]
+
+
+def test_post_blocking_only_posts_variant(env, capsys):
+    gh, ghrun = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    assert post(post_opts(env, blocking_only=True), env["cfg"], gh=gh) == EXIT_OK
+    posted = ghrun.posted()[0]
+    assert "X1 claim" not in posted["body"] and "| P2 | 0 |" in posted["body"]
+    assert "1 non-blocking suggestions were not posted." in posted["body"]
+    assert [c["line"] for c in posted["comments"]] == [1]
+    data = json.loads((run_dir_of(env) / "dry-run.json").read_text())
+    assert data["post"]["blocking_only"] is True
+    assert posted["body"] in (run_dir_of(env) / "review.md").read_text()
+    # with --style, and --force for the second post of the head
+    assert post(post_opts(env, blocking_only=True, style="facts", force=True), env["cfg"], gh=gh) == EXIT_OK
+    assert ghrun.posted()[1]["body"] == data["blocking_only"]["facts"]["body"]
+
+
+def test_post_without_blocking_only_still_posts_everything(env):
+    gh, ghrun = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    assert post(post_opts(env), env["cfg"], gh=gh) == EXIT_OK
+    assert len(ghrun.posted()[0]["comments"]) == 2
+    assert json.loads((run_dir_of(env) / "dry-run.json").read_text())["post"]["blocking_only"] is False
+
+
+def test_post_blocking_only_missing_variant_aborts(env, capsys):
+    gh, ghrun = gh_for(env["head"], env["base"])
+    _dry_run_with_p2(env, gh)
+    saved = run_dir_of(env) / "dry-run.json"
+    data = json.loads(saved.read_text())
+    del data["blocking_only"]  # a dry run saved by an older pr-duet
+    saved.write_text(json.dumps(data))
+    assert post(post_opts(env, blocking_only=True), env["cfg"], gh=gh) == EXIT_FAIL
+    err = capsys.readouterr().err
+    assert f"the dry run of head {env['head'][:12]} saved no blocking-only review; run the review again" in err
+    assert ghrun.posted() == []
+
+
+def test_post_comment_on_clean_posts_note(env, capsys):
+    gh, ghrun = gh_for(env["head"], env["base"], author="them")
+    _, factory = make_runners([findings_doc("claude", [])], [findings_doc("codex", [])])
+    env["opts"].dry_run = True
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    assert post(post_opts(env, event="comment"), env["cfg"], gh=gh) == EXIT_OK
+    posted = ghrun.posted()
+    assert len(posted) == 1 and posted[0]["event"] == "COMMENT" and posted[0]["comments"] == []
+    assert "pr-duet found no issues at" in posted[0]["body"]
+
+
+def test_second_post_same_head_needs_force(env, capsys):
+    gh, ghrun = gh_for(env["head"], env["base"])
+    dry_run(env, gh)
+    assert post(post_opts(env), env["cfg"], gh=gh) == EXIT_OK
+    marker = ghrun.posted()[0]["body"]
+    gh2, ghrun2 = gh_for(env["head"], env["base"], reviews=[marker])  # the first post is now on the PR
+    assert post(post_opts(env), env["cfg"], gh=gh2) == EXIT_ALREADY
+    assert "rerun with --force" in capsys.readouterr().err and ghrun2.posted() == []
+    assert post(post_opts(env, force=True), env["cfg"], gh=gh2) == EXIT_OK
+    assert len(ghrun2.posted()) == 1
+
+
 def test_post_lock_and_secret_scan(env, capsys):
     gh, ghrun = gh_for(env["head"], env["base"])
     dry_run(env, gh)
