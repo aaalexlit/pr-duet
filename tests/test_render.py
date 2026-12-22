@@ -687,6 +687,24 @@ def test_followups_hold_the_body_only_sections_of_their_findings():
     assert ups.in_body == ["C2", "C3"]
 
 
+def test_followups_leave_out_a_disputed_repeat_of_a_carried_blocker():
+    st = carried_state(
+        [
+            finding("C1", start=4, end=4, claim="Old one."),
+            finding("C2", severity="non-blocking", claim="Nit."),
+        ]
+    )
+    st.findings["C1"].finding.repeats = "G9"
+    st.findings["C1"].status = "disputed"
+    assert [p.id for p in st.carried()] == ["G9"]
+    blocking = render_review(st, diffmap(), RenderMeta(HEAD, 1), blocking_only=True).body
+    assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" in blocking.splitlines()
+    assert "1 non-blocking suggestion was not posted." in blocking
+    ups = render_review(st, diffmap(), RenderMeta(HEAD, 1), followups=True)
+    assert "Old one." not in ups.body and "still blocking" not in ups.body and "discussion_r9" not in ups.body
+    assert [c["body"] for c in ups.comments if "Nit." in c["body"]]
+
+
 def test_followups_with_nothing_left_out_is_a_note():
     st = agreed_state([finding("C1")])
     ups = render_review(st, diffmap(), RenderMeta(HEAD, 1), style="facts", followups=True)

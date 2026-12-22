@@ -183,6 +183,13 @@ def _blocking(fs: FindingState) -> bool:
     return fs.status == "agreed" and not fs.pre_existing and fs.level in ("P0", "P1")
 
 
+def _repeats_blocker(fs: FindingState, blockers: dict[str, Prior]) -> bool:
+    """A repeat of a carried open blocker (one that did not end agreed, or the blocker would not be carried): the
+    blocking-only variant lists the blocker itself, so the follow-ups leave the repeat out and nothing counts it as
+    left out."""
+    return not fs.pre_existing and (fs.finding.repeats or "") in blockers
+
+
 def _place(
     state: ReviewState, dm: DiffMap, style: str, introduced: list[FindingState]
 ) -> tuple[list[dict], list[FindingState], list[tuple[FindingState, str]]]:
@@ -279,16 +286,16 @@ def render_review(
     if blocking_only and followups:
         raise ValueError("blocking_only and followups are exclusive")
     posted = state.posted()
-    if followups:
-        return _render_followups(state, dm, meta, style, [fs for fs in posted if not _blocking(fs)])
-    omitted = 0
-    if blocking_only:  # a review that only says what blocks: agreed, introduced P0 and P1
-        keep = [fs for fs in posted if _blocking(fs)]
-        omitted = len(posted) - len(keep)
-        posted = keep
     # earlier confirmed blockers still open: they block in every variant. One a listed introduced finding repeats
     # (a disputed repeat) is listed by that finding, not twice, at the blocker's level or higher.
     blockers = {p.id: p for p in state.carried()}
+    left_out = [fs for fs in posted if not _blocking(fs) and not _repeats_blocker(fs, blockers)]
+    if followups:
+        return _render_followups(state, dm, meta, style, left_out)
+    omitted = 0
+    if blocking_only:  # a review that only says what blocks: agreed, introduced P0 and P1
+        posted = [fs for fs in posted if _blocking(fs)]
+        omitted = len(left_out)
     listed = {fs.finding.repeats for fs in posted if fs.finding.repeats and not fs.pre_existing}
     carried = [p for p in blockers.values() if p.id not in listed]
     n_agreed = sum(1 for fs in posted if fs.status == "agreed")
