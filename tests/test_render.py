@@ -349,7 +349,7 @@ def mk_prior(cid, status, path="a.py", line=3, reraise=False) -> Prior:
     )
 
 
-def agreed_state(findings, priors=(), delta=None) -> ReviewState:
+def agreed_state(findings, priors=()) -> ReviewState:
     """Findings by C<n> id, each agreed at once (a repeat of a declined prior only if the test says so)."""
     st = ReviewState(4, 0.5)
     st.set_priors(list(priors))
@@ -386,13 +386,13 @@ def test_clean_body_is_short_note():
         assert "| Level |" not in out.body and BLOCKING_FULL not in out.body
 
 
-def test_clean_note_delta_and_priors_summary():
+def test_clean_note_priors_summary():
     st = ReviewState(4, 0.5)
     st.set_priors([mk_prior(1, "fixed"), mk_prior(2, "declined"), mk_prior(3, "declined"), mk_prior(4, "open")])
     st.end_round(1)
-    body = render_review(st, DiffMap(), RenderMeta(HEAD, 1, since="abcdef0123456789")).body
+    body = render_review(st, DiffMap(), RenderMeta(HEAD, 1)).body
     assert body.splitlines()[1] == (
-        f"pr-duet found no issues at `{HEAD[:7]}` (changes since `abcdef0`). "
+        f"pr-duet found no issues at `{HEAD[:7]}`. "
         "Earlier findings: 1 fixed, 2 declined by the author."
     )
     only_open = ReviewState(4, 0.5)

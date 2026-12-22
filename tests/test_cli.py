@@ -140,16 +140,17 @@ def test_cli_review_since_flag(world, capsys):
     assert run_json["scope"] == {"mode": "delta", "since": base}
     for side in ("claude", "codex"):
         brief = (world["fake"] / f"{side}.brief1.md").read_text()
-        assert "## Delta review" in brief and ".pr-duet/delta.patch" in brief
+        assert "## Changed since the last review" in brief and ".pr-duet/delta.patch" in brief
     assert "<!-- pr-duet:C1 status=agreed" in capsys.readouterr().out
 
 
-def test_cli_review_since_falls_back_without_failing(world, capsys):
-    assert main(base_args(world, "--dry-run", "--since", world["head"])) == 0
+def test_cli_review_with_a_bad_since_is_a_full_review_without_the_focus_section(world, capsys):
+    assert main(base_args(world, "--dry-run", "--since", "not-a-sha")) == 0
     run_json = json.loads((world["cache"] / "github.com" / "o__r" / "7" / world["head"][:12] / "run.json").read_text())
-    assert run_json["scope"]["mode"] == "full" and "equals head" in run_json["scope"]["reason"]
-    assert "Delta review" not in (world["fake"] / "claude.brief1.md").read_text()
-    assert "equals head" in capsys.readouterr().err
+    assert run_json["scope"] == {"mode": "full", "since": None}
+    assert "Changed since the last review" not in (world["fake"] / "claude.brief1.md").read_text()
+    assert "--since ignored, no focus section: since is not a full 40-character hex sha" in capsys.readouterr().err
+    assert run_json["state"]["findings"]  # the review itself ran as usual
 
 
 def test_post_then_exit_3_then_force(world):

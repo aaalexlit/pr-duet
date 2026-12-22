@@ -86,7 +86,7 @@ class RunOptions:
     event: str | None = None
     style: str | None = None  # None: the config's style_own or style_others
     directions: str | None = None  # what the user wants the reviewers to pay attention to
-    since: str | None = None  # review only what changed since this commit (a full review when it cannot be)
+    since: str | None = None  # an earlier head: the brief points the reviewers at what changed since it first
     repo_dir: Path | None = None
     out_dir: Path | None = None
     cwd: Path = field(default_factory=Path.cwd)
@@ -598,15 +598,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 # a copy in the worktree could leak through. Nothing from [repos].link goes in.
                 _say(err, f"network off: trusted files not copied ({', '.join(link.link)})")
                 link = None
-            # without pr-duet's earlier findings no prior is open, so a delta would drop a re-report of an earlier
-            # blocker as outside it: review the whole diff
-            priors_unread = bool(run.data["pr_comments"].get("priors_unread"))
-            since = None if priors_unread else opts.since
-            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env, since=since)
-            if priors_unread and opts.since is not None:
-                why = "earlier pr-duet findings could not be read"
-                checkout.scope = {"mode": "full", "reason": why}
-                checkout.warnings.append(f"--since ignored, reviewing the whole diff: {why}")
+            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env, since=opts.since)
             run.data["scope"] = checkout.scope
             run.data["checkout"] = {
                 "clone": str(clone),
@@ -627,8 +619,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
 
             state = ReviewState(cfg.max_rounds, cfg.min_confidence)
             state.set_priors(priors)
-            state.priors_unread = priors_unread
-            state.delta = checkout.delta_lines
+            state.priors_unread = bool(run.data["pr_comments"].get("priors_unread"))
             # The reviewers' own gh calls read GitHub as the run's account too, whichever account is active,
             # through a config dir in the owner-only run dir: outside the worktree and its caches, where a
             # sandboxed reviewer command may write, and removed when the run ends (a crashed run's copy, token
@@ -866,7 +857,6 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 state.round,
                 ", ".join(models["claude"]) or cfg.claude_model,
                 ", ".join(models["codex"]) or cfg.codex_model,
-                checkout.scope.get("since") if checkout.scope.get("mode") == "delta" else None,
             )
             styles = {}
             # the same state, map and meta: a comment in two variants is the same bytes in each

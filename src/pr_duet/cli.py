@@ -65,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument(
         "--since",
         metavar="SHA",
-        help="review only what changed since this commit; falls back to a full review if it is not an ancestor of head",
+        help="an earlier head: point the reviewers at what changed since it first; the whole PR stays in scope",
     )
     r.add_argument("--max-rounds", type=int, dest="max_rounds")
     r.add_argument("--min-confidence", type=float, dest="min_confidence")

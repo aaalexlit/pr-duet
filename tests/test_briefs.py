@@ -91,17 +91,16 @@ def test_round1_brief_directions():
     assert text.index("</pr_body>") < text.index("## Directions from the user") < text.index("## Tools and limits")
 
 
-def test_round1_brief_delta_section():
+def test_round1_brief_focus_section():
     full = round1_brief(ctx())
-    assert "Delta review" not in full and ".pr-duet/delta.patch" not in full
+    assert "Changed since the last review" not in full and ".pr-duet/delta.patch" not in full
     since = "c" * 40
     text = round1_brief(ctx(delta_since=since))
-    assert "## Delta review" in text and f"`{since}`" in text
-    assert "anchor on the line just before or just after the removal" in text
-    assert "`.pr-duet/delta.patch`" in text and "outside the delta" in text
-    assert "a blocking security defect: that one is kept wherever it is" in text
-    assert "report it at its real location even outside the delta" in text
-    assert text.index("## Delta review") < text.index("## Tools and limits")
+    assert "## Changed since the last review" in text and f"`{since}`" in text
+    assert "look here first" in text and "`.pr-duet/delta.patch`" in text and "`.pr-duet/delta-commits.txt`" in text
+    assert "The whole PR diff is still in scope; report any defect you find anywhere." in text
+    assert "drops" not in text.split("## Changed since the last review")[1].split("##")[0]
+    assert text.index("## Changed since the last review") < text.index("## Tools and limits")
 
 
 def test_round1_tools_note_by_side_and_network():
@@ -671,8 +670,7 @@ def test_with_no_prior_fitting_the_section_still_states_the_rule_and_the_note(mo
 def test_priors_rule_asks_to_report_an_open_prior_again():
     text = round1_brief(ctx(priors=[_prior(1)]))
     assert (
-        "If a prior is `open` and its defect is still at head, report it again as a finding with `repeats` set to "
-        "it. It is kept wherever it is."
+        "If a prior is `open` and its defect is still at head, report it again as a finding with `repeats` set to it."
     ) in text
 
 

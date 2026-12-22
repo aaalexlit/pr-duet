@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pr_duet.config import RepoLink
-from pr_duet.diff import DiffMap, intersect_added, parse_new_side
 
 STRIP_PATHS = (".claude", ".codex", ".agents", ".mcp.json")
 _EXCLUDE = (".git",)  # .pr-duet is fingerprinted: its inputs exist before the first fingerprint
@@ -330,8 +329,8 @@ def commit_exists(clone: Path, sha: str) -> bool:
 
 _SHA40 = re.compile(r"[0-9a-fA-F]{40}")
 
-# The one diff format of the review: diff.patch and delta.patch both use it, so the line maps agree. See the
-# comment in prepare() for why each flag is there.
+# The one diff format of the review: diff.patch and delta.patch both use it. See the comment in prepare() for why
+# each flag is there.
 _DIFF_FLAGS = [
     "-c",
     "core.quotePath=false",
@@ -363,128 +362,40 @@ class Checkout:
     commits: str
     removed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    since: str | None = None  # the commit the delta is taken from; None for a full review
-    delta_patch: str = ""  # `git diff <since> <head>`, limited to the PR diff's paths; "" for a full review
-    delta_lines: dict[str, set[int]] | None = None  # new-side lines in both patches; None: the whole diff is in scope
-    scope: dict = field(default_factory=lambda: {"mode": "full", "reason": "no --since"})
+    since: str | None = None  # the commit the focus section is taken from; None without one
+    delta_patch: str = ""  # `git diff <since> <head>`, limited to the PR diff's paths; "" without a focus section
+    # run.json `scope`: "delta" only when the focus section is in the brief
+    scope: dict = field(default_factory=lambda: {"mode": "full", "since": None})
 
 
-def _delta(
-    clone: Path, since: str, base_sha: str, head_sha: str, patch: str, env: dict | None
-) -> tuple[str, str | None, str | None]:
-    """(delta patch, reason, normalized since). The reason is None when a delta was taken, and then the patch and
-    the sha are set; otherwise only the reason is. `since` is untrusted (a watcher passes what it stored): it is
-    checked as a full hex sha before any git call and goes to git only as its own argument, never through a
-    shell. Never raises: a delta that cannot be taken, for whatever reason, is a full review."""
+def _delta(clone: Path, since: str, base_sha: str, head_sha: str, env: dict | None) -> tuple[str, str, str]:
+    """(patch, commits, normalized since) for the brief's "Changed since the last review" section. Raises
+    ValueError with the reason when there is none to give. `since` is untrusted (a watcher passes what it stored):
+    it is checked as a full hex sha before any git call and goes to git only as its own argument, never through a
+    shell. The section only focuses the reviewers, so nothing here needs to be exact."""
     if not _SHA40.fullmatch(since):
-        return "", "since is not a full 40-character hex sha", None
-    try:
-        return _delta_checked(clone, since.lower(), base_sha, head_sha, patch, env)
-    except Exception as e:  # an OSError from git (argv too long) is not a CheckoutError, and must not fail the run
-        return "", f"delta diff failed: {type(e).__name__}", None
-
-
-def _changed_paths(clone: Path, spec: list[str], env: dict | None) -> set[str]:
-    """Every path `git diff <spec>` names, both sides of a rename, unquoted (-z). A change with no line in the patch,
-    a mode-only or binary one, is named too."""
-    out = git(
-        ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", *spec],
-        cwd=clone,
-        env=env,
-    )
-    return {n for n in out.split("\0") if n}
-
-
-def _mode_changed(clone: Path, spec: list[str], env: dict | None) -> set[str]:
-    """The paths whose file mode `git diff <spec>` changes (an executable bit, a file turned symlink), from the raw
-    format: `:<old mode> <new mode> <old sha> <new sha> <status>` then the path, NUL-separated (-z). An added or
-    deleted file has an all-zero mode on one side and does not count."""
-    out = git(
-        ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", *spec], cwd=clone, env=env
-    ).split("\0")
-    changed = set()
-    for meta, path in zip(out[0::2], out[1::2]):
-        modes = meta.lstrip(":").split(" ")[:2]
-        if len(modes) == 2 and modes[0] != modes[1] and "000000" not in modes:
-            changed.add(path)
-    return changed
-
-
-def _reverts(pr: DiffMap, at_since: DiffMap, delta: DiffMap) -> bool:
-    """Whether a run of delta lines undoes a change the PR had at `since`, in whole or in part: it removes or
-    replaces lines the PR had added (or adds lines back where the PR had removed some), and a line it adds is not a
-    line the PR diff changes now, so that part is back to its base version. Git puts an edit next to the revert in
-    the same run, so one PR line left in the run does not cover the rest. A pure removal adds no line: it counts
-    when neither line beside it is a PR line now (intersect_added puts both in scope when one is). A base merge
-    touches no line of the PR's own, and a fix that rewrites a PR line leaves a PR line, so neither counts."""
-    for c in delta.changes:
-        had = at_since.added.get(c.path, set()) | at_since.removed_at.get(c.path, set())
-        now = pr.added.get(c.path, set()) | pr.removed_at.get(c.path, set())
-        if c.old & had and not (c.new & now if c.removal else c.new <= now):
-            return True
-    return False
-
-
-def _delta_checked(
-    clone: Path, since: str, base_sha: str, head_sha: str, patch: str, env: dict | None
-) -> tuple[str, str | None, str | None]:
-    if since == head_sha.lower():
-        return "", "since equals head: nothing changed since it", None
+        raise ValueError("since is not a full 40-character hex sha")
+    since = since.lower()
     if not commit_exists(clone, since):
         try:
             git(["fetch", "-q", "origin", since], cwd=clone, env=env)
         except CheckoutError:
             pass
-        if not commit_exists(clone, since):
-            return "", "since not found in the clone or on origin", None
     try:
         git(["merge-base", "--is-ancestor", since, head_sha], cwd=clone, env=env)
     except CheckoutError:
-        return "", "since is not an ancestor of head (force-push or rebase)", None
-    # every path the PR diff names, a deleted file, a rename's old name and a mode-only or binary change too, so the
-    # delta diff sees them. The patch has no `---`/`+++` header for the last two, so its line map cannot name them.
-    paths = sorted(_changed_paths(clone, [f"{base_sha}...{head_sha}"], env) | parse_new_side(patch).paths)
-    if not paths:  # an empty pathspec would mean every path
-        return "", "the PR diff has no paths to limit the delta to", None
-    # `top`: git reads a pathspec against the current directory, and the clone may be a subdirectory of the user's
-    # checkout (run._resolve_clone), while the names are relative to the repository root
-    pathspec = [f":(top,literal){p}" for p in paths]
-    try:
-        delta = git([*_DIFF_FLAGS, since, head_sha, "--", *pathspec], cwd=clone, env=env)
-    except CheckoutError:
-        return "", "the delta diff failed", None
-    if not delta.strip():  # an empty scope would review nothing: what changed is outside the PR's paths
-        return "", "nothing in the PR diff's paths changed since it", None
-    # A file the PR changed at `since` and has since put back to its base version is in neither patch's paths, yet
-    # a caller of what it took away can break. A deleted or renamed file has no new-side line to anchor a finding
-    # on (a caller still importing it). Neither fits the delta line map: review the whole diff.
-    reverted = (
-        _changed_paths(clone, [since, head_sha], env) & _changed_paths(clone, [f"{base_sha}...{since}"], env)
-    ) - set(paths)
-    if reverted:
-        return "", "a file changed since it is back to its base version", None
-    dm = parse_new_side(delta)
-    if dm.paths - set(dm.files):
-        return "", "a file was deleted or renamed since it", None
-    # A removal that leaves no line on either side (a file emptied) is like a deleted file: what it took away can
-    # break a caller, and no delta line is left to anchor that finding on.
-    if any(not c.new for c in dm.changes):
-        return "", "a file lost all its lines since it, with none left to anchor on", None
-    # A mode or binary change has no line either: a finding that a script no longer runs would be outside the delta.
-    changed = _changed_paths(clone, [since, head_sha, "--", *pathspec], env)
-    if changed - set(dm.files) or _mode_changed(clone, [since, head_sha, "--", *pathspec], env):
-        return "", "a file's mode or binary content changed since it, with no line to anchor on", None
-    # A file deleted after base and put back since it with another mode is an added file in the delta, whose zero
-    # old mode _mode_changed skips, while the PR diff shows only the mode change, with no line the delta shares:
-    # a finding that the script no longer runs would be outside the delta.
-    if _mode_changed(clone, [f"{base_sha}...{head_sha}", "--", *pathspec], env) & set(dm.files):
-        return "", "a file whose mode the PR changes changed since it, with no line to anchor on", None
-    # A hunk put back to its base version is like a file put back: in neither patch's lines, yet what it took away
-    # can break a caller, and a finding anchored on the removal would be outside the delta.
-    at_since = parse_new_side(git([*_DIFF_FLAGS, f"{base_sha}...{since}", "--", *pathspec], cwd=clone, env=env))
-    if _reverts(parse_new_side(patch), at_since, dm):
-        return "", "a change the PR made is back to its base version since it", None
-    return delta, None, since
+        raise ValueError("since is unknown or not an ancestor of head (force-push or rebase)") from None
+    # every path the PR diff names, so a base merge's own changes stay out. `top`: the clone may be a subdirectory
+    # of the user's checkout (run._resolve_clone), while the names are relative to the repository root.
+    out = git(
+        ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{head_sha}"], cwd=clone, env=env
+    )
+    pathspec = [f":(top,literal){p}" for p in out.split("\0") if p]
+    patch = git([*_DIFF_FLAGS, since, head_sha, "--", *pathspec], cwd=clone, env=env) if pathspec else ""
+    if not patch.strip():
+        raise ValueError("nothing in the PR diff's paths changed since it")
+    commits = git(["log", "--format=%h %s", f"{since}..{head_sha}"], cwd=clone, env=env)
+    return patch, commits, since
 
 
 def prepare(
@@ -499,9 +410,9 @@ def prepare(
     """`env` as for git(): in the blobless cache clone, `worktree add` and `diff` fetch the blobs they need from
     origin as they go, so they run with the run's gh environment like the fetches do.
 
-    `since` asks for a delta review: when it is an ancestor of head, `.pr-duet/delta.patch` holds what changed
-    since it and delta_lines the new-side lines both it and the PR diff add. Otherwise the review is a full one,
-    with the reason in `scope` and a warning."""
+    `since` asks for a focus section in the brief: `.pr-duet/delta.patch` and `.pr-duet/delta-commits.txt` hold
+    what changed since it. Whatever goes wrong taking them, there is no section and a warning says why; the review
+    is the same full review either way."""
     _create_cache_dir(worktree)
     try:
         git(["worktree", "add", "-q", "--detach", str(worktree), head_sha], cwd=clone, env=env)
@@ -549,34 +460,23 @@ def prepare(
         inputs.mkdir()
         (inputs / "diff.patch").write_text(patch, encoding="utf-8", newline="")  # keep a bare \r as it is
         (inputs / "commits.txt").write_text(commits, encoding="utf-8")
-        scope: dict = {"mode": "full", "reason": "no --since"}
-        delta_patch, delta_lines, delta_since = "", None, None
+        scope: dict = {"mode": "full", "since": None}
+        delta_patch, delta_since = "", None
         if since is not None:
-            delta_patch, why, delta_since = _delta(clone, since, base_sha, head_sha, patch, env)
-            if why is None:
+            try:
+                delta_patch, delta_commits, delta_since = _delta(clone, since, base_sha, head_sha, env)
                 (inputs / "delta.patch").write_text(delta_patch, encoding="utf-8", newline="")
-                delta_lines = intersect_added(parse_new_side(patch), parse_new_side(delta_patch))
+                (inputs / "delta-commits.txt").write_text(delta_commits, encoding="utf-8")
                 scope = {"mode": "delta", "since": delta_since}
-            else:
-                delta_patch = ""
-                scope = {"mode": "full", "reason": why}
-                warnings.append(f"--since ignored, reviewing the whole diff: {why}")
+            except Exception as e:  # an OSError from git (argv too long) or a write: the review goes on without it
+                delta_patch, delta_since = "", None
+                why = str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {str(e)[:300]}"
+                warnings.append(f"--since ignored, no focus section: {why}")
     except Exception:
         remove_worktree(clone, worktree)
         raise
     return Checkout(
-        clone,
-        worktree,
-        base_sha,
-        head_sha,
-        patch,
-        commits,
-        removed,
-        warnings,
-        delta_since,
-        delta_patch,
-        delta_lines,
-        scope,
+        clone, worktree, base_sha, head_sha, patch, commits, removed, warnings, delta_since, delta_patch, scope
     )
 
 

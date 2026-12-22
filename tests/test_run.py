@@ -632,7 +632,7 @@ def test_an_open_prior_nobody_repeats_keeps_requesting_changes(env, capsys):
     assert run_json["state"]["priors"] == run_json["priors"]
 
 
-def test_a_delta_review_from_an_intermediate_head_drops_what_lies_outside_it(env):
+def test_a_since_review_keeps_and_posts_a_finding_outside_what_changed(env):
     import subprocess
 
     from conftest import git_run
@@ -645,19 +645,20 @@ def test_a_delta_review_from_an_intermediate_head_drops_what_lies_outside_it(env
     git_run(["git", "commit", "-q", "-am", "second"], work)
     new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work, text=True).strip()
     git_run(["git", "push", "-q", "origin", "HEAD:refs/pull/7/head"], work)
-    gh, _ = gh_for(new_head, env["base"])
-    _, factory = make_runners(
+    gh, ghrun = gh_for(new_head, env["base"], author="someone")
+    runners, factory = make_runners(
         [findings_doc("claude", [finding("C1", line=1), finding("C2", line=2)]), cross_doc()],
-        [findings_doc("codex", []), cross_doc([confirm("C2")])],
+        [findings_doc("codex", []), cross_doc([confirm("C1"), confirm("C2")])],
     )
-    env["opts"].dry_run, env["opts"].since = True, env["head"]  # the first head: an intermediate commit of the PR
-    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    env["opts"].since = env["head"]  # the first head: line 1 did not change since it, line 2 did
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=True, ask=lambda prompt: "") == EXIT_OK
     rdir = env["tmp"] / "cache" / "github.com" / "o__r" / "7" / new_head[:12]
     run_json = json.loads((rdir / "run.json").read_text())
     assert run_json["scope"] == {"mode": "delta", "since": env["head"]}
-    assert run_json["state"]["dropped"] == [{"side": "claude", "round": 1, "id": "C1", "reason": "outside delta"}]
-    review_md = (rdir / "review.md").read_text()
-    assert "C2 claim" in review_md and "C1 claim" not in review_md
+    assert run_json["state"]["dropped"] == []
+    assert "## Changed since the last review" in runners["claude"].briefs[0]
+    posted = ghrun.posted()[-1]
+    assert sorted(c["line"] for c in posted["comments"]) == [1, 2]
 
 
 def _existing(env, gh):
@@ -982,8 +983,7 @@ def test_unreadable_existing_comments_do_not_stop_the_review(env, capsys):
     assert "HTTP 403" in run_json["pr_comments"]["error"]
 
 
-def test_unreadable_earlier_findings_force_a_full_review_and_no_approve(env, capsys):
-    # with no prior known to be open, a delta would drop a re-report of an earlier blocker as outside it
+def test_unreadable_earlier_findings_keep_the_focus_section_and_do_not_approve(env, capsys):
     gh, ghrun = gh_for(env["head"], env["base"])
     ghrun.responses = {"api repos/o/r/issues/7/comments": (1, "", "gh: Forbidden (HTTP 403)"), **ghrun.responses}
     _, factory = _two_round_runners()
@@ -991,10 +991,7 @@ def test_unreadable_earlier_findings_force_a_full_review_and_no_approve(env, cap
     assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
     run_json = json.loads((run_dir_of(env) / "run.json").read_text())
     assert run_json["pr_comments"]["priors_unread"] is True
-    assert run_json["scope"] == {"mode": "full", "reason": "earlier pr-duet findings could not be read"}
-    assert "--since ignored, reviewing the whole diff: earlier pr-duet findings could not be read" in (
-        capsys.readouterr().err
-    )
+    assert run_json["scope"] == {"mode": "delta", "since": env["base"]}
     assert "Not checked: pr-duet's earlier findings on this PR could not be read" in run_json["review"]["body"]
 
 

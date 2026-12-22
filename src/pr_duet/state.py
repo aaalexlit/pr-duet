@@ -79,8 +79,6 @@ class ReviewState:
         # pr-duet's earlier comments could not be read (a failed fetch or write check): an earlier blocker may be
         # open though no prior says so
         self.priors_unread = False
-        # new-side lines a delta review (`--since`) puts in scope, per file; None: a full review, all in scope
-        self.delta: dict[str, set[int]] | None = None
 
     # ---- priors ----------------------------------------------------------
     def set_priors(self, priors: list[Prior]) -> None:
@@ -172,18 +170,6 @@ class ReviewState:
                 return d
         return None
 
-    def _outside_delta(self, f: Finding) -> bool:
-        """True when a delta review is on and none of the finding's lines is a delta line. A finding that repeats
-        an open prior is an earlier defect nobody fixed or answered: it stays wherever it is."""
-        if self.delta is None:
-            return False
-        p = self.priors.get(f.repeats) if f.repeats else None
-        if p is not None and p.status == "open":
-            return False
-        if level_of(f) == "P0":  # a P0 is never hidden by the scope: a delta that only deletes has no lines to anchor
-            return False
-        return not any(f.line_start <= n <= f.line_end for n in self.delta.get(f.file, ()))
-
     # ---- adding findings -------------------------------------------------
     def add_findings(self, side: str, findings: list[Finding], round_no: int) -> list[FindingState]:
         added: list[FindingState] = []
@@ -200,9 +186,6 @@ class ReviewState:
             reason = self._reraise_reason(f)
             if reason is not None:
                 self._drop(side, round_no, f, reason)
-                continue
-            if self._outside_delta(f):
-                self._drop(side, round_no, f, "outside delta")
                 continue
             # Keep the id the model chose: it is the name the model's later duplicate_of verdicts use.
             # Only a collision with an existing finding renumbers, to the next free index.

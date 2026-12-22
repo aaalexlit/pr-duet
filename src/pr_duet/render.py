@@ -29,7 +29,6 @@ class RenderMeta:
     rounds: int
     claude_model: str = ""
     codex_model: str = ""
-    since: str | None = None  # the delta base, when the review covered only what changed since it
 
 
 @dataclass
@@ -164,10 +163,7 @@ def _clean_note(state: ReviewState, meta: RenderMeta, omitted: int) -> str:
     sha = f"`{meta.head[:7]}`"
     if omitted:
         return f"No blocking findings at {sha}. {_not_posted(omitted)}"
-    note = f"pr-duet found no issues at {sha}"
-    if meta.since:
-        note += f" (changes since `{meta.since[:7]}`)"
-    note += "."
+    note = f"pr-duet found no issues at {sha}."
     fixed = sum(1 for p in state.priors.values() if p.status == "fixed")
     declined = sum(1 for p in state.priors.values() if p.status == "declined")
     if fixed or declined:

@@ -619,33 +619,17 @@ def merged(tmp_path: Path):
     return repo, b2, h1, _git_out(["git", "rev-parse", "HEAD"], repo)
 
 
-def test_prepare_since_excludes_base_merge_lines(merged, tmp_path: Path):
+def test_prepare_since_writes_the_focus_files(merged, tmp_path: Path):
     repo, base, h1, head = merged
     wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=h1)
+    co = prepare(repo, wt, base, head, None, since=h1.upper())
     assert co.scope == {"mode": "delta", "since": h1} and co.since == h1 and co.warnings == []
-    assert "+l10 delta" in co.delta_patch and "+l18 base" in co.delta_patch
-    assert co.delta_lines == {"f.txt": {10}}  # line 18 came in from base: not in the PR diff
-    assert "l3 feature" in co.patch and (wt / ".pr-duet" / "delta.patch").read_text() == co.delta_patch
-    remove_worktree(repo, wt)
-
-
-def test_prepare_since_writes_delta_patch(remote_and_clone, tmp_path: Path):
-    bare, clone, base, head = remote_and_clone
-    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
-    run(["git", "checkout", "-q", "-b", "more", head], clone)
-    (clone / "app.py").write_text("print(2)\nprint(3)\n")
-    (clone / "extra.py").write_text("x = 1\n")
-    run(["git", "add", "."], clone)
-    run(["git", "commit", "-q", "-m", "second"], clone)
-    new_head = _git_out(["git", "rev-parse", "HEAD"], clone)
-    wt = tmp_path / "wt"
-    co = prepare(clone, wt, base, new_head, None, since=head)
-    assert co.scope == {"mode": "delta", "since": head}
-    assert "+print(3)" in co.delta_patch and "-print(1)" not in co.delta_patch and "+print(2)" not in co.delta_patch
+    assert "+l10 delta" in co.delta_patch and "l3 feature" not in co.delta_patch
     assert (wt / ".pr-duet" / "delta.patch").read_text() == co.delta_patch
-    assert co.delta_lines == {".mcp.json": set(), "app.py": {2}, "extra.py": {1}}
-    remove_worktree(clone, wt)
+    commits = (wt / ".pr-duet" / "delta-commits.txt").read_text()
+    assert "c2" in commits and "merge main" in commits and "h1" not in commits
+    assert (wt / ".pr-duet" / "diff.patch").read_text() == co.patch  # the whole PR diff is still there
+    remove_worktree(repo, wt)
 
 
 def _commit_on(clone: Path, start: str, changes: dict[str, str | None], branch: str = "more") -> str:
@@ -662,37 +646,14 @@ def _commit_on(clone: Path, start: str, changes: dict[str, str | None], branch: 
     return _git_out(["git", "rev-parse", "HEAD"], clone)
 
 
-def test_prepare_since_with_a_file_deleted_since_it_falls_back(remote_and_clone, tmp_path: Path):
-    # a caller still importing the deleted file breaks, and the deleted file has no new-side line to anchor on
+def test_prepare_since_keeps_the_focus_section_when_a_file_was_deleted_since_it(remote_and_clone, tmp_path: Path):
+    # the section only points the reviewers somewhere: a deletion needs no fallback
     bare, clone, base, head = remote_and_clone
     run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
     new_head = _commit_on(clone, head, {"app.py": None, ".mcp.json": '{"a": 1}'})
     wt = tmp_path / "wt"
     co = prepare(clone, wt, base, new_head, None, since=head)
-    _assert_full(co, wt, "a file was deleted or renamed since it")
-    remove_worktree(clone, wt)
-
-
-def test_prepare_since_with_a_file_renamed_since_it_falls_back(remote_and_clone, tmp_path: Path):
-    bare, clone, base, head = remote_and_clone
-    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
-    since = _commit_on(clone, head, {"app.py": "".join(f"line {i}\n" for i in range(20))})
-    run(["git", "mv", "app.py", "app2.py"], clone)
-    new_head = _commit_on(clone, "", {".mcp.json": '{"a": 1}'})
-    wt = tmp_path / "wt"
-    co = prepare(clone, wt, base, new_head, None, since=since)
-    _assert_full(co, wt, "a file was deleted or renamed since it")
-    remove_worktree(clone, wt)
-
-
-def test_prepare_since_with_a_file_put_back_to_base_falls_back(remote_and_clone, tmp_path: Path):
-    # app.py is back to base, so neither patch names it, but its caller may have broken; .mcp.json keeps a delta
-    bare, clone, base, head = remote_and_clone
-    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
-    new_head = _commit_on(clone, head, {"app.py": "print(1)\n", ".mcp.json": '{"a": 1}'})
-    wt = tmp_path / "wt"
-    co = prepare(clone, wt, base, new_head, None, since=head)
-    _assert_full(co, wt, "back to its base version")
+    assert co.scope == {"mode": "delta", "since": head} and "deleted file mode" in co.delta_patch
     remove_worktree(clone, wt)
 
 
@@ -710,46 +671,6 @@ def _repo(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:
     return repo, base
 
 
-def test_prepare_since_with_a_mode_only_change_since_it_falls_back(tmp_path: Path):
-    # the PR diff shows job.sh with mode headers only, no `---`/`+++`: its line map does not name it, and a delta
-    # limited to it would leave out that the script no longer runs
-    repo, base = _repo(tmp_path, {"job.sh": "echo hi\n", "app.py": "a = 1\n"})
-    run(["git", "checkout", "-q", "main"], repo)
-    run(["git", "update-index", "--chmod=+x", "job.sh"], repo)
-    run(["git", "commit", "-q", "-m", "exec"], repo)
-    base = _git_out(["git", "rev-parse", "HEAD"], repo)
-    run(["git", "checkout", "-q", "-B", "feature", base], repo)
-    since = _commit_on(repo, "", {"app.py": "a = 2\n"}, branch="feature")
-    run(["git", "update-index", "--chmod=-x", "job.sh"], repo)
-    head = _commit_on(repo, "", {"app.py": "a = 3\n"}, branch="feature")
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    assert "old mode 100755" in co.patch
-    _assert_full(co, wt, "mode or binary content changed since it")
-    remove_worktree(repo, wt)
-
-
-@pytest.mark.parametrize("restored", ["echo hi\n", "echo hi\necho bye\n"])
-def test_prepare_since_with_a_deleted_executable_restored_without_its_bit_falls_back(tmp_path: Path, restored: str):
-    # job.sh is executable at base, absent at `since`, and back at head without the bit: in the delta it is an added
-    # file (zero old mode), and the PR diff shows the lost bit with no line the delta shares, or only the edited one
-    repo, _ = _repo(tmp_path, {"job.sh": "echo hi\n", "app.py": "a = 1\n"})
-    run(["git", "checkout", "-q", "main"], repo)
-    run(["git", "update-index", "--chmod=+x", "job.sh"], repo)
-    run(["git", "commit", "-q", "-m", "exec"], repo)
-    base = _git_out(["git", "rev-parse", "HEAD"], repo)
-    run(["git", "checkout", "-q", "-B", "feature", base], repo)
-    run(["git", "rm", "-q", "-f", "job.sh"], repo)
-    since = _commit_on(repo, "", {"app.py": "a = 2\n"}, branch="feature")
-    head = _commit_on(repo, "", {"job.sh": restored, "app.py": "a = 3\n"}, branch="feature")
-    assert _git_out(["git", "ls-tree", head, "job.sh"], repo).startswith("100644")
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    assert "old mode 100755" in co.patch
-    _assert_full(co, wt, "a file whose mode the PR changes changed since it")
-    remove_worktree(repo, wt)
-
-
 def test_prepare_since_from_a_subdirectory_limits_the_delta_to_the_root_paths(tmp_path: Path):
     # run from pkg/ of the user's checkout, `:(literal)README.md` would name pkg/README.md, not the root file
     repo, base = _repo(tmp_path, {"README.md": "r1\n", "app.py": "a = 1\n"})
@@ -761,7 +682,7 @@ def test_prepare_since_from_a_subdirectory_limits_the_delta_to_the_root_paths(tm
     wt = tmp_path / "wt"
     co = prepare(repo / "pkg", wt, base, head, None, since=since)
     assert co.scope == {"mode": "delta", "since": since}
-    assert co.delta_lines == {"README.md": {2}, "app.py": {1}, "pkg/README.md": set()}
+    assert "+r3" in co.delta_patch and "+a = 2" in co.delta_patch
     remove_worktree(repo, wt)
 
 
@@ -777,97 +698,7 @@ def test_prepare_from_a_subdirectory_still_refuses_an_option_like_name_at_the_ro
         prepare(clone / "sub", tmp_path / "wt", base, head2, None)
 
 
-def test_prepare_since_with_a_binary_change_since_it_falls_back(tmp_path: Path):
-    repo, base = _repo(tmp_path, {"app.py": "a = 1\n"})
-    since = _commit_on(repo, "", {"app.py": "a = 2\n"}, branch="feature")
-    (repo / "logo.bin").write_bytes(b"\x00\x01\x02")
-    head = _commit_on(repo, "", {"logo.bin": "\x00\x01\x02\x03", "app.py": "a = 3\n"}, branch="feature")
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    assert "Binary files" in co.patch
-    _assert_full(co, wt, "mode or binary content changed since it")
-    remove_worktree(repo, wt)
-
-
-def test_prepare_since_with_a_hunk_put_back_to_base_falls_back(tmp_path: Path):
-    # at since the PR added validate(x) inside m.py and a caller that relies on it; the next commit takes only the
-    # validate(x) line out. The PR diff no longer has that hunk, so a finding anchored on the removal, as the brief
-    # says, would be outside the delta lines, and so would one on the caller.
-    base_text = "".join(f"line {i}\n" for i in range(1, 31))
-    repo, base = _repo(tmp_path, {"m.py": base_text})
-    lines = base_text.splitlines(keepends=True)
-    since = _commit_on(repo, "", {"m.py": "".join(lines[:10] + ["validate(x)\n"] + lines[10:] + ["caller()\n"])})
-    head = _commit_on(repo, "", {"m.py": base_text + "caller()\n"})
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    _assert_full(co, wt, "a change the PR made is back to its base version since it")
-    remove_worktree(repo, wt)
-
-
-def test_prepare_since_with_a_pr_line_rewritten_keeps_the_delta(tmp_path: Path):
-    # a fix that rewrites a line the PR added leaves a PR line there: not a revert
-    base_text = "".join(f"line {i}\n" for i in range(1, 31))
-    repo, base = _repo(tmp_path, {"m.py": base_text})
-    lines = base_text.splitlines(keepends=True)
-    since = _commit_on(repo, "", {"m.py": "".join(lines[:10] + ["validate(x)\n"] + lines[10:])})
-    head = _commit_on(repo, "", {"m.py": "".join(lines[:10] + ["validate(x, strict=True)\n"] + lines[10:])})
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    assert co.scope == {"mode": "delta", "since": since} and co.delta_lines == {"m.py": {11}}
-    remove_worktree(repo, wt)
-
-
-def test_prepare_since_with_a_revert_next_to_a_kept_edit_falls_back(tmp_path: Path):
-    # at since the PR changed lines 2 and 3; the next commit puts line 2 back to base and changes line 3 again. Git
-    # puts both in one run, and line 3 is still a PR line, but line 2 is in neither patch: a finding on what its
-    # revert took away would be outside the delta.
-    base_text = "".join(f"line {i}\n" for i in range(1, 11))
-    repo, base = _repo(tmp_path, {"w.py": base_text})
-    lines = base_text.splitlines(keepends=True)
-    since = _commit_on(repo, "", {"w.py": "".join(lines[:1] + ["decode(p)\n", "timeout=5\n"] + lines[3:])})
-    head = _commit_on(repo, "", {"w.py": "".join(lines[:2] + ["timeout=9\n"] + lines[3:])})
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    _assert_full(co, wt, "a change the PR made is back to its base version since it")
-    remove_worktree(repo, wt)
-
-
-def test_prepare_since_with_a_file_emptied_falls_back(tmp_path: Path):
-    # the PR added lib.py and a caller; the next commit empties lib.py. The removal leaves no line to anchor on.
-    repo, base = _repo(tmp_path, {"app.py": "x = 1\n"})
-    since = _commit_on(repo, "", {"lib.py": "def f():\n    return 1\n", "app.py": "from lib import f\nx = f()\n"})
-    head = _commit_on(repo, "", {"lib.py": ""})
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    _assert_full(co, wt, "a file lost all its lines since it")
-    remove_worktree(repo, wt)
-
-
-def test_prepare_since_puts_both_sides_of_a_removal_next_to_a_pr_line_in_scope(tmp_path: Path):
-    # base `def h` / `check` / `return`; the PR adds `log` after `check`, then removes `check`. The PR diff shows a
-    # replacement on line 2 only; a finding anchored on line 1, just before the removal, must still be in scope.
-    repo, base = _repo(tmp_path, {"m.py": "def h(req):\n    check(req)\n    return go()\n"})
-    since = _commit_on(repo, "", {"m.py": "def h(req):\n    check(req)\n    log(req)\n    return go()\n"})
-    head = _commit_on(repo, "", {"m.py": "def h(req):\n    log(req)\n    return go()\n"})
-    wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=since)
-    assert co.scope == {"mode": "delta", "since": since} and co.delta_lines == {"m.py": {1, 2}}
-    remove_worktree(repo, wt)
-
-
-def test_prepare_since_anchors_a_removal_on_its_neighbours(remote_and_clone, tmp_path: Path):
-    bare, clone, base, head = remote_and_clone
-    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
-    since = _commit_on(clone, head, {"app.py": "a\nb\nc\n"})
-    new_head = _commit_on(clone, "", {"app.py": "a\nc\n"})
-    wt = tmp_path / "wt"
-    co = prepare(clone, wt, base, new_head, None, since=since)
-    assert co.scope == {"mode": "delta", "since": since} and "-b" in co.delta_patch
-    assert co.delta_lines == {".mcp.json": set(), "app.py": {1, 2}}
-    remove_worktree(clone, wt)
-
-
-def test_prepare_since_with_nothing_changed_in_the_prs_paths_falls_back(remote_and_clone, tmp_path: Path):
+def test_prepare_since_with_nothing_changed_in_the_prs_paths_has_no_focus_section(remote_and_clone, tmp_path: Path):
     bare, clone, base, head = remote_and_clone
     run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
     since = _commit_on(clone, head, {"other.txt": "x\n"})
@@ -879,10 +710,10 @@ def test_prepare_since_with_nothing_changed_in_the_prs_paths_falls_back(remote_a
 
 
 def _assert_full(co: Checkout, wt: Path, needle: str):
-    assert co.scope["mode"] == "full" and needle in co.scope["reason"]
-    assert co.since is None and co.delta_patch == "" and co.delta_lines is None
-    assert any(needle in w for w in co.warnings)
-    assert not (wt / ".pr-duet" / "delta.patch").exists()
+    assert co.scope == {"mode": "full", "since": None}
+    assert co.since is None and co.delta_patch == ""
+    assert any(w.startswith("--since ignored, no focus section: ") and needle in w for w in co.warnings)
+    assert not (wt / ".pr-duet" / "delta-commits.txt").exists()
     assert (wt / ".pr-duet" / "diff.patch").read_text() == co.patch
 
 
@@ -890,11 +721,11 @@ def test_prepare_without_since_is_a_full_review(remote_and_clone, tmp_path: Path
     bare, clone, base, head = remote_and_clone
     wt = tmp_path / "wt"
     co = prepare(clone, wt, base, head, None)
-    assert co.scope["mode"] == "full" and co.warnings == [] and co.delta_lines is None and co.since is None
+    assert co.scope == {"mode": "full", "since": None} and co.warnings == [] and co.since is None
     remove_worktree(clone, wt)
 
 
-def test_prepare_since_not_ancestor_falls_back(merged, tmp_path: Path):
+def test_prepare_since_not_ancestor_has_no_focus_section(merged, tmp_path: Path):
     repo, base, h1, head = merged
     run(["git", "checkout", "-q", "-b", "other", base], repo)
     (repo / "g.txt").write_text("g\n")
@@ -907,24 +738,24 @@ def test_prepare_since_not_ancestor_falls_back(merged, tmp_path: Path):
     remove_worktree(repo, wt)
 
 
-def test_prepare_since_equal_head_falls_back(merged, tmp_path: Path):
+def test_prepare_since_equal_head_has_no_focus_section(merged, tmp_path: Path):
     repo, base, h1, head = merged
     wt = tmp_path / "wt"
-    co = prepare(repo, wt, base, head, None, since=head.upper())
-    _assert_full(co, wt, "equals head")
+    co = prepare(repo, wt, base, head, None, since=head)
+    _assert_full(co, wt, "nothing in the PR diff's paths changed")
     remove_worktree(repo, wt)
 
 
-def test_prepare_since_unknown_sha_falls_back(remote_and_clone, tmp_path: Path):
+def test_prepare_since_unknown_sha_has_no_focus_section(remote_and_clone, tmp_path: Path):
     bare, clone, base, head = remote_and_clone
     wt = tmp_path / "wt"
     co = prepare(clone, wt, base, head, None, since="1234567890abcdef1234567890abcdef12345678")
-    _assert_full(co, wt, "not found")
+    _assert_full(co, wt, "unknown or not an ancestor")
     remove_worktree(clone, wt)
 
 
 @pytest.mark.parametrize("bad", ["abc1234", "--output=/tmp/x", "g" * 40, "a" * 41, "", "HEAD", "main; rm -rf /"])
-def test_prepare_since_not_40_hex_falls_back_without_calling_git(remote_and_clone, tmp_path: Path, bad: str):
+def test_prepare_since_not_40_hex_has_no_focus_section(remote_and_clone, tmp_path: Path, bad: str):
     bare, clone, base, head = remote_and_clone
     wt = tmp_path / "wt"
     co = prepare(clone, wt, base, head, None, since=bad)
@@ -933,7 +764,6 @@ def test_prepare_since_not_40_hex_falls_back_without_calling_git(remote_and_clon
 
 
 def test_prepare_since_fetches_a_sha_the_clone_lacks(remote_and_clone, tmp_path: Path):
-    # a commit only origin has is fetched once by sha: it is found (so the reason is the ancestry, not "not found")
     bare, clone, base, head = remote_and_clone
     other = tmp_path / "other"
     run(["git", "clone", "-q", str(bare), str(other)], tmp_path)
@@ -965,5 +795,21 @@ def test_prepare_since_survives_an_oserror_from_the_delta_diff(merged, tmp_path:
     monkeypatch.setattr(ck, "git", flaky)
     wt = tmp_path / "wt"
     co = prepare(repo, wt, base, head, None, since=h1)
-    _assert_full(co, wt, "delta diff failed: OSError")
+    _assert_full(co, wt, "OSError")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_survives_a_failed_write(merged, tmp_path: Path, monkeypatch):
+    repo, base, h1, head = merged
+    real = Path.write_text
+
+    def failing(self, *a, **kw):
+        if self.name == "delta-commits.txt":
+            raise OSError(28, "No space left on device")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", failing)
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=h1)
+    _assert_full(co, wt, "No space left on device")
     remove_worktree(repo, wt)
