@@ -660,3 +660,35 @@ def test_a_merged_repeat_agreed_down_to_p2_settles_every_prior_it_repeats():
     st.apply_cross("claude", cross([verdict("X1", "confirm")]), 2)
     assert st.findings["X1"].status == "agreed" and st.findings["X1"].level == "P2"
     assert st.carried() == []
+
+
+@pytest.mark.parametrize("survivor", [{}, {"severity": "non-blocking"}, {"axis": "security"}, {"repeats": "G2"}])
+def test_a_repeat_of_a_declined_prior_is_not_merged_away(survivor):
+    # the judge calls the P0 a duplicate of its own finding: the P0 stays, and its declined prior stays its own
+    st = with_priors(prior("G1"), prior("G2", replies=False))
+    st.settle_priors({"claude": [ps("G1", "declined"), ps("G2", "open")]})
+    st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    st.add_findings("claude", [finding("C1", **survivor)], 1)
+    st.end_round(1)
+    st.apply_cross("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")]), 2)
+    st.apply_cross("codex", cross([verdict("C1", "confirm")]), 2)
+    x1, c1 = st.findings["X1"], st.findings["C1"]
+    assert (x1.status, x1.level, x1.repeated, x1.found_by_both) == ("agreed", "P0", {"G1"}, True)
+    assert "G1" not in c1.repeated
+    assert {fs.finding.id for fs in st.posted()} == {"X1", "C1"}
+
+
+@pytest.mark.parametrize("claude_first", [True, False])
+def test_a_finding_merged_into_a_p0_repeat_of_a_declined_prior_posts_the_p0_once(claude_first):
+    # the other direction, with the P0 confirmed or called a duplicate in return
+    for back in (verdict("X1", "confirm"), verdict("X1", "duplicate_of", duplicate_of="C1")):
+        st = with_priors(prior("G1"))
+        st.settle_priors({"claude": [ps("G1", "declined")]})
+        st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+        st.add_findings("claude", [finding("C1")], 1)
+        st.end_round(1)
+        docs = [("claude", cross([back])), ("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")]))]
+        for side, doc in docs if claude_first else reversed(docs):
+            st.apply_cross(side, doc, 2)
+        assert [(fs.finding.id, fs.level, fs.status) for fs in st.posted()] == [("X1", "P0", "agreed")]
+        assert st.findings["C1"].merged_into == "X1"

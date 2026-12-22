@@ -288,6 +288,14 @@ class ReviewState:
                     f"into it (reciprocal duplicates); recorded as confirm"
                 )
                 kind, found_by_both = "confirm", True
+            elif self._declined(fs.finding.repeats) is not None:
+                # Only a P0 may repeat a declined prior, and it is posted with a link to it. Merged away, the P0 and
+                # the link would be lost, or the link would hold back a survivor that never repeated the prior.
+                self.log.append(
+                    f"round {round_no}: {side} marked {v.id} duplicate_of {duplicate_of}, but it repeats declined "
+                    f"{fs.finding.repeats}; recorded as confirm"
+                )
+                kind, found_by_both = "confirm", True
             elif root != duplicate_of:
                 self.log.append(
                     f"round {round_no}: {v.id} duplicate_of {duplicate_of} retargeted to its survivor {root}"

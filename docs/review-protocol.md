@@ -49,7 +49,7 @@ Each side returns a `pr-duet.findings.v2` document. The document's `verdict` and
 - `.pr-duet/delta-commits.txt` is `git log --format='%h %s' <since>..<head>`.
 - The round-1 brief adds a "Changed since the last review" section (`briefs._delta_section`): look here first; the whole PR diff is still in scope; report any defect found anywhere.
 
-If any of that fails (not 40 hex, unknown, not an ancestor after a force-push or rebase, a git or write error, or an empty patch, as when `since` is the head), the section is left out, a warning goes to stderr and `run.json`'s `checkout.warnings`, and the review goes on as the same full review. `run.json` records `scope` as `{"mode": "delta", "since": <sha>}` when the section is in the brief, and `{"mode": "full", "since": null}` otherwise.
+If any of that fails (not 40 hex, unknown, not an ancestor after a force-push or rebase, a git or write error, an empty patch, as when `since` is the head, or a secret in the delta patch or its commit subjects, as when an earlier head held one this head removed), the section is left out, neither delta file is left in the worktree, a warning goes to stderr and `run.json`'s `checkout.warnings`, and the review goes on as the same full review. `run.json` records `scope` as `{"mode": "delta", "since": <sha>}` when the section is in the brief, and `{"mode": "full", "since": null}` otherwise.
 
 ## Existing PR comments as "already raised"
 
@@ -159,6 +159,7 @@ A response is one of:
 - A downgrade left with nothing to change is recorded as `confirm`.
 - A `duplicate_of` on a held finding, or naming an unknown id, is recorded as `confirm`.
 - A `duplicate_of` that names a finding already merged is retargeted to that finding's survivor. When the chain leads back to the judged finding (each side called the other's the duplicate), it is recorded as `confirm` with `found_by_both` set, so one agreed finding remains.
+- A `duplicate_of` on a finding that repeats a declined prior is recorded as `confirm` with `found_by_both` set: only a P0 may repeat a declined prior, and it must reach the author as a P0 with its link. The finding it was called a duplicate of keeps its own lifecycle, so both may be posted. The other direction merges as usual.
 - An `accept_downgrade` against a refute is recorded as `withdraw`.
 
 Each rewrite adds a line to `ReviewState.log`, which `run.json` keeps.
@@ -187,7 +188,7 @@ stateDiagram-v2
 `agreed`, `merged`, `withdrawn` and `disputed` are terminal (`state.TERMINAL`). Rules the state machine applies:
 
 - An agreed finding records `agreed_by` (always the judge, whether it confirmed or the owner accepted its downgrade) and `agreed_round`. An accepted downgrade rewrites the finding's `severity` and `origin`; `original_severity` and `original_origin` keep what the owner reported.
-- A merge closes the duplicate, sets `merged_into`, and marks the survivor `found_by_both`. When the duplicate has `repeats` and the survivor has none, the survivor takes it: it is the same defect, so it repeats the same prior. The survivor keeps its own lifecycle. If it ends `withdrawn` or `disputed`, the merged duplicate stays closed.
+- A merge closes the duplicate, sets `merged_into`, and marks the survivor `found_by_both`. When the duplicate has `repeats` and the survivor has none, the survivor takes it: it is the same defect, so it repeats the same prior. That prior is never a declined one (see the verdict rules above). The survivor keeps its own lifecycle. If it ends `withdrawn` or `disputed`, the merged duplicate stays closed.
 - A hold returns the finding to `open` for the same judge, with the rebuttal attached in the next cross brief.
 - At the cap, `end_round` turns every `open` or `pending` finding into `disputed`. A disputed finding keeps its last verdict and last response.
 

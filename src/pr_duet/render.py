@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from textwrap import indent
 
 from pr_duet.diff import DiffMap, anchor
 from pr_duet.forge import marker
 from pr_duet.priors import RERAISE, Prior
+from pr_duet.protocol import Finding
 from pr_duet.state import LEVEL_ORDER, FindingState, ReviewState
 
 ALERT = {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
@@ -60,6 +62,17 @@ def _path(path: str) -> str:
     return _safe("".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in path))
 
 
+def _detail(f: Finding) -> list[str]:
+    """The evidence, with a code fence it left open closed, and the suggested fix."""
+    evidence = _safe(f.evidence.strip())
+    if evidence.count("```") % 2:
+        evidence += "\n```"
+    lines = ["", evidence, ""]
+    if f.recommendation.strip():
+        lines.append(f"Suggested: {_safe(f.recommendation.strip())}")
+    return lines
+
+
 def _reraise_line(url: str) -> str:
     # priors.build finds this line by RERAISE and the `discussion_r<id>` link after it
     return f"{RERAISE}: {url}"
@@ -89,12 +102,7 @@ def render_comment(fs: FindingState, note: str = "", style: str = "full", rerais
             lines.append(f"> **{tag}, disputed.** {owner} holds it, {judge} {_verb(fs.last_verdict.verdict)}. {claim}")
     if note:
         lines.append(f"> _pr-duet: {_one_line(note)}._")
-    evidence = _safe(f.evidence.strip())
-    if evidence.count("```") % 2:
-        evidence += "\n```"
-    lines += ["", evidence, ""]
-    if f.recommendation.strip():
-        lines.append(f"Suggested: {_safe(f.recommendation.strip())}")
+    lines += _detail(f)
     if fs.status == "disputed" and fs.last_verdict is not None:
         v = fs.last_verdict
         objection = _safe(_one_line(f"{v.reason} {v.evidence}"))
@@ -118,12 +126,7 @@ def _facts_comment(fs: FindingState, note: str, reraise_url: str = "") -> str:
     if note:
         note = _one_line(note)
         lines.append(f"> _{note[:1].upper()}{note[1:]}._")
-    evidence = _safe(f.evidence.strip())
-    if evidence.count("```") % 2:
-        evidence += "\n```"
-    lines += ["", evidence, ""]
-    if f.recommendation.strip():
-        lines.append(f"Suggested: {_safe(f.recommendation.strip())}")
+    lines += _detail(f)
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -235,7 +238,8 @@ def _body_sections(
         blockers = {p.id: p for p in state.carried()}
         lines += ["", "### Still open from earlier reviews", ""]
         for fs, url in still_open:
-            claim = _safe(_one_line(fs.finding.claim))
+            f = fs.finding
+            claim = f"`{_path(f.file)}:{f.line_start}` {_safe(_one_line(f.claim))}"
             blocker = blockers.get(fs.finding.repeats or "")
             if blocker is not None:  # the repeat did not end agreed: the earlier confirmed blocker stands
                 lines.append(
@@ -245,7 +249,10 @@ def _body_sections(
             else:
                 tag = fs.level if fs.status == "agreed" else f"{fs.level}, {word}"
                 lines.append(f"- {tag} {claim} \u2014 earlier: {url}")
-        lines += [f"- {p.level} {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}" for p in carried]
+            lines.append(indent("\n".join(_detail(f)).rstrip(), "  "))  # indented: it stays in the list item
+        for p in carried:  # no evidence of this run: it is in the linked comment
+            place = f"{_path(p.path)}:{p.line}" if isinstance(p.line, int) else _path(p.path)
+            lines.append(f"- {p.level} `{place}` {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}")
     if in_body:
         lines += ["", "### Findings outside the diff", ""]
         for fs in in_body:

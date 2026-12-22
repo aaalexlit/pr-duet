@@ -603,7 +603,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 _say(err, w)
             if not checkout.patch.strip():
                 raise Abort("the diff is empty; nothing to review")
-            hits = scan_secrets(checkout.patch + checkout.delta_patch)
+            hits = scan_secrets(checkout.patch)
             if hits:
                 raise Abort(
                     f"the diff contains what looks like a secret ({_shown(hits)}); refusing to send it to a model"

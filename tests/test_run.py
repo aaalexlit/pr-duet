@@ -626,7 +626,7 @@ def test_an_open_prior_nobody_repeats_keeps_requesting_changes(env, capsys):
     posted = ghrun.posted()[-1]
     assert posted["event"] == "REQUEST_CHANGES" and posted["comments"] == []
     assert "### Still open from earlier reviews" in posted["body"]
-    assert "- P1 Old blocker. \u2014 earlier: https://github.com/o/r/pull/7#discussion_r11" in posted["body"]
+    assert "- P1 `app.py:1` Old blocker. \u2014 earlier: https://github.com/o/r/pull/7#discussion_r11" in posted["body"]
     run_json = json.loads((run_dir_of(env) / "run.json").read_text())
     assert [(p["id"], p["status"], p["carried"]) for p in run_json["priors"]] == [("G11", "open", True)]
     assert run_json["state"]["priors"] == run_json["priors"]
@@ -1639,6 +1639,32 @@ def test_secret_in_diff_aborts(remote_and_clone, tmp_path, capsys):
     assert ghrun.posted() == []
     err = capsys.readouterr().err
     assert "assignment" in err and "private key" in err
+
+
+def test_a_secret_only_in_the_since_delta_drops_the_focus_section(env, capsys):
+    import subprocess
+
+    from conftest import git_run
+
+    bare, work = env["tmp"] / "origin.git", env["tmp"] / "work"
+    git_run(["git", "clone", "-q", str(bare), str(work)], env["tmp"])
+    git_run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], work)
+    git_run(["git", "checkout", "-q", "-b", "more", "FETCH_HEAD"], work)
+    heads = []
+    # Split literals so pr-duet's own secret scan ignores this fixture when it reviews this repository.
+    for text in ("print(2)\nPASS" + "WORD = 'Hunter2Hunter2Hunter2'\n", "print(2)\nprint(3)\n"):
+        (work / "app.py").write_text(text)
+        git_run(["git", "commit", "-q", "-am", "c"], work)
+        heads.append(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=work, text=True).strip())
+    leak, fixed = heads
+    git_run(["git", "push", "-q", "origin", "HEAD:refs/pull/7/head"], work)
+    gh, _ = gh_for(fixed, env["base"])
+    runners, factory = make_runners([findings_doc("claude", [])], [findings_doc("codex", [])])
+    env["opts"].since, env["opts"].dry_run = leak, True
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    out = capsys.readouterr()
+    assert "--since ignored, no focus section" in out.err and "Hunter2" not in out.err + out.out
+    assert "## Changed since the last review" not in runners["claude"].briefs[0]
 
 
 def test_secret_in_the_rendered_review_aborts_before_posting(env, capsys):

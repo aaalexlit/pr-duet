@@ -410,7 +410,7 @@ def test_still_open_section_not_inline():
     out = render_review(st, diffmap(), RenderMeta(HEAD, 1))
     assert [c["body"].count("Fresh.") for c in out.comments] == [1]  # one inline comment, for C1
     assert "### Still open from earlier reviews" in out.body
-    assert f"- P2 Old one. \u2014 earlier: {PR_URL}#discussion_r9" in out.body
+    assert f"- P2 `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9" in out.body
     assert "| P2 | 1 |" in out.body and "| P1 | 1 |" in out.body  # counted at their level
     assert out.in_body == []
 
@@ -537,7 +537,7 @@ def carried_state(findings=()) -> ReviewState:
 
 def test_a_carried_open_blocker_is_listed_and_counted_in_every_variant():
     st = carried_state()
-    line = f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9"
+    line = f"- P1 `a.py:4` old claim \u2014 earlier: {PR_URL}#discussion_r9"
     for style in ("full", "facts"):
         for b in (False, True):
             out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style, blocking_only=b)
@@ -553,11 +553,44 @@ def test_a_carried_blocker_follows_the_finding_based_still_open_lines():
     st.findings["C1"].finding.repeats = "G7"
     out = render_review(st, diffmap(), RenderMeta(HEAD, 1))
     section = out.body.split("### Still open from earlier reviews\n\n", 1)[1].splitlines()
-    assert section[:2] == [
-        f"- P2 Old one. \u2014 earlier: {PR_URL}#discussion_r7",
-        f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9",
+    assert section[:6] == [
+        f"- P2 `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r7",
+        "",
+        "  Evidence here.",
+        "",
+        "  Suggested: Do this.",
+        f"- P1 `a.py:4` old claim \u2014 earlier: {PR_URL}#discussion_r9",
     ]
     assert "| P1 | 1 |" in out.body and "| P2 | 1 |" in out.body
+
+
+def test_a_still_open_repeat_keeps_its_evidence_inside_the_list_item():
+    st = carried_state(
+        [finding("C1", file="a\n`b.py", start=4, end=4, claim="Old one.", evidence="Shown by:\n\n```\nx <!-- y")]
+    )
+    st.findings["C1"].finding.repeats = "G9"
+    for style in ("full", "facts"):
+        out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style)
+        section = out.body.split("### Still open from earlier reviews\n\n", 1)[1].splitlines()
+        assert section == [
+            f"- P1 `a\\n`b.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9",
+            "",
+            "  Shown by:",
+            "",
+            "  ```",
+            "  x <!- - y",
+            "  ```",
+            "",
+            "  Suggested: Do this.",
+        ]
+
+
+def test_a_carried_prior_without_a_line_is_listed_by_its_file():
+    for line in ("outdated", "file"):
+        st = carried_state()
+        st.priors["G9"].line = line
+        body = render_review(st, diffmap(), RenderMeta(HEAD, 1)).body
+        assert f"- P1 `a.py` old claim \u2014 earlier: {PR_URL}#discussion_r9" in body.splitlines()
 
 
 def test_a_disputed_repeat_keeps_the_carry_and_is_listed_once():
@@ -568,14 +601,16 @@ def test_a_disputed_repeat_keeps_the_carry_and_is_listed_once():
     full = render_review(st, diffmap(), RenderMeta(HEAD, 1))
     section = full.body.split("### Still open from earlier reviews\n\n", 1)[1].splitlines()
     assert section[0] == (
-        f"- P1 Old one. \u2014 earlier: {PR_URL}#discussion_r9. Confirmed earlier and still blocking; this review's "
+        f"- P1 `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9. Confirmed earlier and still blocking; this review's "
         "repeat of it is disputed."
     )
-    assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" not in full.body and "| P1 | 1 |" in full.body
+    assert (
+        f"- P1 `a.py:4` old claim \u2014 earlier: {PR_URL}#discussion_r9" not in full.body and "| P1 | 1 |" in full.body
+    )
     facts = render_review(st, diffmap(), RenderMeta(HEAD, 1), "facts").body
     assert "this review's repeat of it is unconfirmed." in facts
     blocking = render_review(st, diffmap(), RenderMeta(HEAD, 1), blocking_only=True)
-    assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" in blocking.body.splitlines()
+    assert f"- P1 `a.py:4` old claim \u2014 earlier: {PR_URL}#discussion_r9" in blocking.body.splitlines()
     assert "No blocking findings" not in blocking.body
 
 
@@ -585,7 +620,9 @@ def test_a_disputed_p2_repeat_of_a_carried_p1_is_counted_and_listed_as_p1():
     st.findings["C1"].status = "disputed"
     body = render_review(st, diffmap(), RenderMeta(HEAD, 1)).body
     assert "| P1 | 1 |" in body and "| P2 | 0 |" in body
-    assert f"- P1 Old one. \u2014 earlier: {PR_URL}#discussion_r9. Confirmed earlier and still blocking" in body
+    assert (
+        f"- P1 `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9. Confirmed earlier and still blocking" in body
+    )
 
 
 def test_a_disputed_repeat_of_an_unconfirmed_prior_is_labelled():
@@ -601,9 +638,9 @@ def test_a_disputed_repeat_of_an_unconfirmed_prior_is_labelled():
     st.findings["C1"].status, st.findings["C1"].awaiting = "disputed", "none"
     st.end_round(1)
     full = render_review(st, diffmap(), RenderMeta(HEAD, 1)).body
-    assert f"- P1, disputed Old one. \u2014 earlier: {PR_URL}#discussion_r9" in full.splitlines()
+    assert f"- P1, disputed `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9" in full.splitlines()
     facts = render_review(st, diffmap(), RenderMeta(HEAD, 1), "facts").body
-    assert f"- P1, unconfirmed Old one. \u2014 earlier: {PR_URL}#discussion_r9" in facts.splitlines()
+    assert f"- P1, unconfirmed `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9" in facts.splitlines()
 
 
 def test_unread_priors_are_named_in_the_clean_review():
@@ -663,7 +700,7 @@ def test_followups_hold_the_body_only_sections_of_their_findings():
     st.findings["C4"].finding.repeats = "G7"
     ups = render_review(st, diffmap(), RenderMeta(HEAD, 1), followups=True)
     assert ups.comments == [] and "Blocking." not in ups.body
-    assert f"- P2 Old one. \u2014 earlier: {PR_URL}#discussion_r7" in ups.body
+    assert f"- P2 `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r7" in ups.body
     assert "discussion_r9" not in ups.body  # the carried blocker belongs to the blocking review
     assert "### Findings outside the diff" in ups.body and "Nowhere." in ups.body
     assert "### Pre-existing issues" in ups.body and "Was there." in ups.body
@@ -681,7 +718,7 @@ def test_followups_leave_out_a_disputed_repeat_of_a_carried_blocker():
     st.findings["C1"].status = "disputed"
     assert [p.id for p in st.carried()] == ["G9"]
     blocking = render_review(st, diffmap(), RenderMeta(HEAD, 1), blocking_only=True).body
-    assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" in blocking.splitlines()
+    assert f"- P1 `a.py:4` old claim \u2014 earlier: {PR_URL}#discussion_r9" in blocking.splitlines()
     assert "1 non-blocking suggestion was not posted." in blocking
     ups = render_review(st, diffmap(), RenderMeta(HEAD, 1), followups=True)
     assert "Old one." not in ups.body and "still blocking" not in ups.body and "discussion_r9" not in ups.body

@@ -624,8 +624,8 @@ def test_prepare_since_writes_the_focus_files(merged, tmp_path: Path):
     wt = tmp_path / "wt"
     co = prepare(repo, wt, base, head, None, since=h1.upper())
     assert co.scope == {"mode": "delta", "since": h1} and co.since == h1 and co.warnings == []
-    assert "+l10 delta" in co.delta_patch and "l3 feature" not in co.delta_patch
-    assert (wt / ".pr-duet" / "delta.patch").read_text() == co.delta_patch
+    delta = (wt / ".pr-duet" / "delta.patch").read_text()
+    assert "+l10 delta" in delta and "l3 feature" not in delta
     commits = (wt / ".pr-duet" / "delta-commits.txt").read_text()
     assert "c2" in commits and "merge main" in commits and "h1" not in commits
     assert (wt / ".pr-duet" / "diff.patch").read_text() == co.patch  # the whole PR diff is still there
@@ -653,7 +653,8 @@ def test_prepare_since_keeps_the_focus_section_when_a_file_was_deleted_since_it(
     new_head = _commit_on(clone, head, {"app.py": None, ".mcp.json": '{"a": 1}'})
     wt = tmp_path / "wt"
     co = prepare(clone, wt, base, new_head, None, since=head)
-    assert co.scope == {"mode": "delta", "since": head} and "deleted file mode" in co.delta_patch
+    assert co.scope == {"mode": "delta", "since": head}
+    assert "deleted file mode" in (wt / ".pr-duet" / "delta.patch").read_text()
     remove_worktree(clone, wt)
 
 
@@ -682,7 +683,8 @@ def test_prepare_since_from_a_subdirectory_limits_the_delta_to_the_root_paths(tm
     wt = tmp_path / "wt"
     co = prepare(repo / "pkg", wt, base, head, None, since=since)
     assert co.scope == {"mode": "delta", "since": since}
-    assert "+r3" in co.delta_patch and "+a = 2" in co.delta_patch
+    delta = (wt / ".pr-duet" / "delta.patch").read_text()
+    assert "+r3" in delta and "+a = 2" in delta
     remove_worktree(repo, wt)
 
 
@@ -711,9 +713,9 @@ def test_prepare_since_with_nothing_changed_in_the_prs_paths_has_no_focus_sectio
 
 def _assert_full(co: Checkout, wt: Path, needle: str):
     assert co.scope == {"mode": "full", "since": None}
-    assert co.since is None and co.delta_patch == ""
+    assert co.since is None
     assert any(w.startswith("--since ignored, no focus section: ") and needle in w for w in co.warnings)
-    assert not (wt / ".pr-duet" / "delta-commits.txt").exists()
+    assert sorted(p.name for p in (wt / ".pr-duet").iterdir()) == ["commits.txt", "diff.patch"]
     assert (wt / ".pr-duet" / "diff.patch").read_text() == co.patch
 
 
@@ -778,6 +780,23 @@ def test_prepare_since_fetches_a_sha_the_clone_lacks(remote_and_clone, tmp_path:
     co = prepare(clone, wt, base, head, None, since=side)
     assert commit_exists(clone, side)
     _assert_full(co, wt, "not an ancestor")
+    remove_worktree(clone, wt)
+
+
+@pytest.mark.parametrize("where", ["removed line", "commit subject"])
+def test_prepare_since_with_a_secret_in_the_delta_has_no_focus_section(remote_and_clone, tmp_path: Path, where: str):
+    bare, clone, base, head = remote_and_clone
+    # Split literals so pr-duet's own secret scan ignores this fixture when it reviews this repository.
+    secret = "ghp_" + "a1" * 18
+    since = _commit_on(clone, head, {"app.py": f"print(2)\n{secret}\n" if where == "removed line" else "print(5)\n"})
+    new_head = _commit_on(clone, "", {"app.py": "print(2)\nprint(3)\n"})
+    if where == "commit subject":
+        run(["git", "commit", "-q", "--amend", "-m", f"drop {secret}"], clone)
+        new_head = _git_out(["git", "rev-parse", "HEAD"], clone)
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=since)
+    _assert_full(co, wt, "looks like a secret")
+    assert not any(secret in w for w in co.warnings)
     remove_worktree(clone, wt)
 
 

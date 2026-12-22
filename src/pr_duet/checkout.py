@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pr_duet.config import RepoLink
+from pr_duet.scans import scan_secrets
 
 STRIP_PATHS = (".claude", ".codex", ".agents", ".mcp.json")
 _EXCLUDE = (".git",)  # .pr-duet is fingerprinted: its inputs exist before the first fingerprint
@@ -363,7 +364,6 @@ class Checkout:
     removed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     since: str | None = None  # the commit the focus section is taken from; None without one
-    delta_patch: str = ""  # `git diff <since> <head>`, limited to the PR diff's paths; "" without a focus section
     # run.json `scope`: "delta" only when the focus section is in the brief
     scope: dict = field(default_factory=lambda: {"mode": "full", "since": None})
 
@@ -411,8 +411,8 @@ def prepare(
     origin as they go, so they run with the run's gh environment like the fetches do.
 
     `since` asks for a focus section in the brief: `.pr-duet/delta.patch` and `.pr-duet/delta-commits.txt` hold
-    what changed since it. Whatever goes wrong taking them, there is no section and a warning says why; the review
-    is the same full review either way."""
+    what changed since it. Whatever goes wrong taking them, or a secret in them, there is no section, neither file
+    is left and a warning says why; the review is the same full review either way."""
     _create_cache_dir(worktree)
     try:
         git(["worktree", "add", "-q", "--detach", str(worktree), head_sha], cwd=clone, env=env)
@@ -461,23 +461,26 @@ def prepare(
         (inputs / "diff.patch").write_text(patch, encoding="utf-8", newline="")  # keep a bare \r as it is
         (inputs / "commits.txt").write_text(commits, encoding="utf-8")
         scope: dict = {"mode": "full", "since": None}
-        delta_patch, delta_since = "", None
+        delta_since = None
         if since is not None:
+            delta_files = (inputs / "delta.patch", inputs / "delta-commits.txt")
             try:
-                delta_patch, delta_commits, delta_since = _delta(clone, since, base_sha, head_sha, env)
-                (inputs / "delta.patch").write_text(delta_patch, encoding="utf-8", newline="")
-                (inputs / "delta-commits.txt").write_text(delta_commits, encoding="utf-8")
-                scope = {"mode": "delta", "since": delta_since}
+                delta_patch, delta_commits, sha = _delta(clone, since, base_sha, head_sha, env)
+                # The PR diff may be clean of it: a secret an earlier head added and this one removed.
+                if scan_secrets(delta_patch) or scan_secrets(delta_commits):
+                    raise ValueError("what changed since it contains what looks like a secret")
+                delta_files[0].write_text(delta_patch, encoding="utf-8", newline="")
+                delta_files[1].write_text(delta_commits, encoding="utf-8")
+                delta_since, scope = sha, {"mode": "delta", "since": sha}
             except Exception as e:  # an OSError from git (argv too long) or a write: the review goes on without it
-                delta_patch, delta_since = "", None
+                for f in delta_files:
+                    f.unlink(missing_ok=True)  # a failure here ends the run: no reviewer may read a partial file
                 why = str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {str(e)[:300]}"
                 warnings.append(f"--since ignored, no focus section: {why}")
     except Exception:
         remove_worktree(clone, worktree)
         raise
-    return Checkout(
-        clone, worktree, base_sha, head_sha, patch, commits, removed, warnings, delta_since, delta_patch, scope
-    )
+    return Checkout(clone, worktree, base_sha, head_sha, patch, commits, removed, warnings, delta_since, scope)
 
 
 # the directory name run.py gives a worktree: tempfile.mkdtemp(prefix=f"pr-duet-{number}-{head[:12]}-")

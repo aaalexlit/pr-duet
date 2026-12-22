@@ -52,3 +52,9 @@ def test_loop_skill_reads_a_clean_review_without_a_table():
     st.end_round(1)
     body = render_review(st, DiffMap(), RenderMeta("a" * 40, 1)).body
     assert "| Level |" not in body and body.splitlines()[1].startswith("pr-duet found no issues")
+
+
+def test_loop_skill_follows_the_link_of_a_still_open_line_without_evidence():
+    text = (ROOT / "skills" / "pr-duet-loop" / "SKILL.md").read_text()
+    assert text.count("### Still open from earlier reviews") == 2  # the fix brief and triage
+    assert "gh api --hostname <HOST> repos/<owner>/<repo>/pulls/comments/<id>" in text
