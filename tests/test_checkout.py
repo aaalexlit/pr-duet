@@ -582,3 +582,253 @@ def test_prepare_refuses_a_head_with_a_file_named_like_an_option(remote_and_clon
     with pytest.raises(CheckoutError, match="named like an option.*sub/--output"):
         prepare(clone, tmp_path / "wt", base, head2, None)
     assert not (tmp_path / "wt").exists()
+
+
+def _git_out(args, cwd) -> str:
+    return subprocess.check_output(args, cwd=cwd, text=True).strip()
+
+
+@pytest.fixture
+def merged(tmp_path: Path):
+    """One repo: base B2 (line 18 changed on main), a feature branch with H1 (line 3), C2 (line 10), then a merge
+    of main. Returns (repo, base=B2, h1, head=merge)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run(["git", "init", "-q", "-b", "main"], repo)
+    (repo / "f.txt").write_text("".join(f"l{i}\n" for i in range(1, 21)))
+    run(["git", "add", "."], repo)
+    run(["git", "commit", "-q", "-m", "base"], repo)
+    run(["git", "checkout", "-q", "-b", "feature"], repo)
+    lines = (repo / "f.txt").read_text().splitlines(keepends=True)
+    lines[2] = "l3 feature\n"
+    (repo / "f.txt").write_text("".join(lines))
+    run(["git", "commit", "-q", "-am", "h1"], repo)
+    h1 = _git_out(["git", "rev-parse", "HEAD"], repo)
+    run(["git", "checkout", "-q", "main"], repo)
+    lines[2] = "l3\n"
+    lines[17] = "l18 base\n"
+    (repo / "f.txt").write_text("".join(lines))
+    run(["git", "commit", "-q", "-am", "b2"], repo)
+    b2 = _git_out(["git", "rev-parse", "HEAD"], repo)
+    run(["git", "checkout", "-q", "feature"], repo)
+    lines = (repo / "f.txt").read_text().splitlines(keepends=True)
+    lines[9] = "l10 delta\n"
+    (repo / "f.txt").write_text("".join(lines))
+    run(["git", "commit", "-q", "-am", "c2"], repo)
+    run(["git", "merge", "-q", "--no-ff", "-m", "merge main", "main"], repo)
+    return repo, b2, h1, _git_out(["git", "rev-parse", "HEAD"], repo)
+
+
+def test_prepare_since_writes_the_focus_files(merged, tmp_path: Path):
+    repo, base, h1, head = merged
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=h1.upper())
+    assert co.scope == {"mode": "delta", "since": h1} and co.since == h1 and co.warnings == []
+    delta = (wt / ".pr-duet" / "delta.patch").read_text()
+    assert "+l10 delta" in delta and "l3 feature" not in delta
+    commits = (wt / ".pr-duet" / "delta-commits.txt").read_text()
+    assert "c2" in commits and "merge main" in commits and "h1" not in commits
+    assert (wt / ".pr-duet" / "diff.patch").read_text() == co.patch  # the whole PR diff is still there
+    remove_worktree(repo, wt)
+
+
+def _commit_on(clone: Path, start: str, changes: dict[str, str | None], branch: str = "more") -> str:
+    """Commit `changes` (path to text, None to delete) on `branch`, made from `start` if new; return the sha."""
+    if start:
+        run(["git", "checkout", "-q", "-B", branch, start], clone)
+    for name, text in changes.items():
+        if text is None:
+            run(["git", "rm", "-q", name], clone)
+        else:
+            (clone / name).write_text(text)
+            run(["git", "add", name], clone)
+    run(["git", "commit", "-q", "-m", "c"], clone)
+    return _git_out(["git", "rev-parse", "HEAD"], clone)
+
+
+def test_prepare_since_keeps_the_focus_section_when_a_file_was_deleted_since_it(remote_and_clone, tmp_path: Path):
+    # the section only points the reviewers somewhere: a deletion needs no fallback
+    bare, clone, base, head = remote_and_clone
+    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
+    new_head = _commit_on(clone, head, {"app.py": None, ".mcp.json": '{"a": 1}'})
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=head)
+    assert co.scope == {"mode": "delta", "since": head}
+    assert "deleted file mode" in (wt / ".pr-duet" / "delta.patch").read_text()
+    remove_worktree(clone, wt)
+
+
+def _repo(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:
+    """A repo with `files` committed on main and a `feature` branch checked out at it; returns (repo, base)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run(["git", "init", "-q", "-b", "main"], repo)
+    for name, text in files.items():
+        (repo / name).write_text(text)
+    run(["git", "add", "."], repo)
+    run(["git", "commit", "-q", "-m", "base"], repo)
+    base = _git_out(["git", "rev-parse", "HEAD"], repo)
+    run(["git", "checkout", "-q", "-b", "feature"], repo)
+    return repo, base
+
+
+def test_prepare_since_from_a_subdirectory_limits_the_delta_to_the_root_paths(tmp_path: Path):
+    # run from pkg/ of the user's checkout, `:(literal)README.md` would name pkg/README.md, not the root file
+    repo, base = _repo(tmp_path, {"README.md": "r1\n", "app.py": "a = 1\n"})
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "README.md").write_text("p1\n")
+    run(["git", "add", "pkg"], repo)
+    since = _commit_on(repo, "", {"README.md": "r2\n"}, branch="feature")
+    head = _commit_on(repo, "", {"README.md": "r2\nr3\n", "app.py": "a = 2\n"}, branch="feature")
+    wt = tmp_path / "wt"
+    co = prepare(repo / "pkg", wt, base, head, None, since=since)
+    assert co.scope == {"mode": "delta", "since": since}
+    delta = (wt / ".pr-duet" / "delta.patch").read_text()
+    assert "+r3" in delta and "+a = 2" in delta
+    remove_worktree(repo, wt)
+
+
+def test_prepare_from_a_subdirectory_still_refuses_an_option_like_name_at_the_root(remote_and_clone, tmp_path):
+    bare, clone, base, head = remote_and_clone
+    (clone / "sub").mkdir()
+    (clone / "sub" / "x.py").write_text("x")
+    (clone / "--output").write_text("x")
+    run(["git", "add", "sub", "--", "--output"], clone)
+    run(["git", "commit", "-q", "-m", "evil"], clone)
+    head2 = _git_out(["git", "rev-parse", "HEAD"], clone)
+    with pytest.raises(CheckoutError, match="named like an option.*--output"):
+        prepare(clone / "sub", tmp_path / "wt", base, head2, None)
+
+
+def test_prepare_since_with_nothing_changed_in_the_prs_paths_has_no_focus_section(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
+    since = _commit_on(clone, head, {"other.txt": "x\n"})
+    new_head = _commit_on(clone, "", {"other.txt": None})  # back to base: not in the PR diff
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=since)
+    _assert_full(co, wt, "nothing in the PR diff's paths changed")
+    remove_worktree(clone, wt)
+
+
+def _assert_full(co: Checkout, wt: Path, needle: str):
+    assert co.scope == {"mode": "full", "since": None}
+    assert co.since is None
+    assert any(w.startswith("--since ignored, no focus section: ") and needle in w for w in co.warnings)
+    assert sorted(p.name for p in (wt / ".pr-duet").iterdir()) == ["commits.txt", "diff.patch"]
+    assert (wt / ".pr-duet" / "diff.patch").read_text() == co.patch
+
+
+def test_prepare_without_since_is_a_full_review(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, head, None)
+    assert co.scope == {"mode": "full", "since": None} and co.warnings == [] and co.since is None
+    remove_worktree(clone, wt)
+
+
+def test_prepare_since_not_ancestor_has_no_focus_section(merged, tmp_path: Path):
+    repo, base, h1, head = merged
+    run(["git", "checkout", "-q", "-b", "other", base], repo)
+    (repo / "g.txt").write_text("g\n")
+    run(["git", "add", "."], repo)
+    run(["git", "commit", "-q", "-m", "other"], repo)
+    other = _git_out(["git", "rev-parse", "HEAD"], repo)
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=other)
+    _assert_full(co, wt, "not an ancestor")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_equal_head_has_no_focus_section(merged, tmp_path: Path):
+    repo, base, h1, head = merged
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=head)
+    _assert_full(co, wt, "nothing in the PR diff's paths changed")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_unknown_sha_has_no_focus_section(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, head, None, since="1234567890abcdef1234567890abcdef12345678")
+    _assert_full(co, wt, "unknown or not an ancestor")
+    remove_worktree(clone, wt)
+
+
+@pytest.mark.parametrize("bad", ["abc1234", "--output=/tmp/x", "g" * 40, "a" * 41, "", "HEAD", "main; rm -rf /"])
+def test_prepare_since_not_40_hex_has_no_focus_section(remote_and_clone, tmp_path: Path, bad: str):
+    bare, clone, base, head = remote_and_clone
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, head, None, since=bad)
+    _assert_full(co, wt, "40")
+    remove_worktree(clone, wt)
+
+
+def test_prepare_since_fetches_a_sha_the_clone_lacks(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    other = tmp_path / "other"
+    run(["git", "clone", "-q", str(bare), str(other)], tmp_path)
+    run(["git", "checkout", "-q", "-b", "side", base], other)
+    (other / "side.txt").write_text("s\n")
+    run(["git", "add", "."], other)
+    run(["git", "commit", "-q", "-m", "side"], other)
+    side = _git_out(["git", "rev-parse", "HEAD"], other)
+    run(["git", "push", "-q", "origin", "side:refs/pull/9/head"], other)
+    assert not commit_exists(clone, side)
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, head, None, since=side)
+    assert commit_exists(clone, side)
+    _assert_full(co, wt, "not an ancestor")
+    remove_worktree(clone, wt)
+
+
+@pytest.mark.parametrize("where", ["removed line", "commit subject"])
+def test_prepare_since_with_a_secret_in_the_delta_has_no_focus_section(remote_and_clone, tmp_path: Path, where: str):
+    bare, clone, base, head = remote_and_clone
+    # Split literals so pr-duet's own secret scan ignores this fixture when it reviews this repository.
+    secret = "ghp_" + "a1" * 18
+    since = _commit_on(clone, head, {"app.py": f"print(2)\n{secret}\n" if where == "removed line" else "print(5)\n"})
+    new_head = _commit_on(clone, "", {"app.py": "print(2)\nprint(3)\n"})
+    if where == "commit subject":
+        run(["git", "commit", "-q", "--amend", "-m", f"drop {secret}"], clone)
+        new_head = _git_out(["git", "rev-parse", "HEAD"], clone)
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=since)
+    _assert_full(co, wt, "looks like a secret")
+    assert not any(secret in w for w in co.warnings)
+    remove_worktree(clone, wt)
+
+
+def test_prepare_since_survives_an_oserror_from_the_delta_diff(merged, tmp_path: Path, monkeypatch):
+    import pr_duet.checkout as ck
+
+    repo, base, h1, head = merged
+    real = ck.git
+
+    def flaky(args, cwd=None, env=None):
+        if "diff" in args and h1 in args:
+            raise OSError(7, "Argument list too long")
+        return real(args, cwd=cwd, env=env)
+
+    monkeypatch.setattr(ck, "git", flaky)
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=h1)
+    _assert_full(co, wt, "OSError")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_survives_a_failed_write(merged, tmp_path: Path, monkeypatch):
+    repo, base, h1, head = merged
+    real = Path.write_text
+
+    def failing(self, *a, **kw):
+        if self.name == "delta-commits.txt":
+            raise OSError(28, "No space left on device")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", failing)
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=h1)
+    _assert_full(co, wt, "No space left on device")
+    remove_worktree(repo, wt)

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pr_duet.config import RepoLink
+from pr_duet.scans import scan_secrets
 
 STRIP_PATHS = (".claude", ".codex", ".agents", ".mcp.json")
 _EXCLUDE = (".git",)  # .pr-duet is fingerprinted: its inputs exist before the first fingerprint
@@ -327,6 +328,31 @@ def commit_exists(clone: Path, sha: str) -> bool:
 # ---- worktree ---------------------------------------------------------------------
 
 
+_SHA40 = re.compile(r"[0-9a-fA-F]{40}")
+
+# The one diff format of the review: diff.patch and delta.patch both use it. See the comment in prepare() for why
+# each flag is there.
+_DIFF_FLAGS = [
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--diff-algorithm=myers",
+    "--inter-hunk-context=0",
+    "--indent-heuristic",
+    "--find-renames",
+    "--submodule=short",
+    "--ignore-submodules=none",
+    "-U3",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+]
+
+
 @dataclass
 class Checkout:
     clone: Path
@@ -337,13 +363,56 @@ class Checkout:
     commits: str
     removed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    since: str | None = None  # the commit the focus section is taken from; None without one
+    # run.json `scope`: "delta" only when the focus section is in the brief
+    scope: dict = field(default_factory=lambda: {"mode": "full", "since": None})
+
+
+def _delta(clone: Path, since: str, base_sha: str, head_sha: str, env: dict | None) -> tuple[str, str, str]:
+    """(patch, commits, normalized since) for the brief's "Changed since the last review" section. Raises
+    ValueError with the reason when there is none to give. `since` is untrusted (a watcher passes what it stored):
+    it is checked as a full hex sha before any git call and goes to git only as its own argument, never through a
+    shell. The section only focuses the reviewers, so nothing here needs to be exact."""
+    if not _SHA40.fullmatch(since):
+        raise ValueError("since is not a full 40-character hex sha")
+    since = since.lower()
+    if not commit_exists(clone, since):
+        try:
+            git(["fetch", "-q", "origin", since], cwd=clone, env=env)
+        except CheckoutError:
+            pass
+    try:
+        git(["merge-base", "--is-ancestor", since, head_sha], cwd=clone, env=env)
+    except CheckoutError:
+        raise ValueError("since is unknown or not an ancestor of head (force-push or rebase)") from None
+    # every path the PR diff names, so a base merge's own changes stay out. `top`: the clone may be a subdirectory
+    # of the user's checkout (run._resolve_clone), while the names are relative to the repository root.
+    out = git(
+        ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{head_sha}"], cwd=clone, env=env
+    )
+    pathspec = [f":(top,literal){p}" for p in out.split("\0") if p]
+    patch = git([*_DIFF_FLAGS, since, head_sha, "--", *pathspec], cwd=clone, env=env) if pathspec else ""
+    if not patch.strip():
+        raise ValueError("nothing in the PR diff's paths changed since it")
+    commits = git(["log", "--format=%h %s", f"{since}..{head_sha}"], cwd=clone, env=env)
+    return patch, commits, since
 
 
 def prepare(
-    clone: Path, worktree: Path, base_sha: str, head_sha: str, link: RepoLink | None, env: dict | None = None
+    clone: Path,
+    worktree: Path,
+    base_sha: str,
+    head_sha: str,
+    link: RepoLink | None,
+    env: dict | None = None,
+    since: str | None = None,
 ) -> Checkout:
     """`env` as for git(): in the blobless cache clone, `worktree add` and `diff` fetch the blobs they need from
-    origin as they go, so they run with the run's gh environment like the fetches do."""
+    origin as they go, so they run with the run's gh environment like the fetches do.
+
+    `since` asks for a focus section in the brief: `.pr-duet/delta.patch` and `.pr-duet/delta-commits.txt` hold
+    what changed since it. Whatever goes wrong taking them, or a secret in them, there is no section, neither file
+    is left and a warning says why; the review is the same full review either way."""
     _create_cache_dir(worktree)
     try:
         git(["worktree", "add", "-q", "--detach", str(worktree), head_sha], cwd=clone, env=env)
@@ -364,7 +433,10 @@ def prepare(
         # reviewed at all, at any depth (`git -C sub log *` sees sub's names).
         option_like = [
             n
-            for n in git(["ls-tree", "-r", "--name-only", "-z", head_sha], cwd=clone, env=env).split("\0")
+            # --full-tree: from a subdirectory of the user's checkout, ls-tree would list only that subdirectory
+            for n in git(["ls-tree", "-r", "--full-tree", "--name-only", "-z", head_sha], cwd=clone, env=env).split(
+                "\0"
+            )
             if any(part.startswith("-") for part in n.split("/"))
         ]
         if option_like:
@@ -382,39 +454,33 @@ def prepare(
         # core.quotePath off: a non-ASCII file name is written as it is, not as "\320\277.md", so the reviewers
         # and the line map (diff.parse_new_side) see the name a finding will use. A double quote, backslash or
         # control character still gets C-quoted; the line map decodes those.
-        patch = git(
-            [
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.suppressBlankEmpty=false",
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--diff-algorithm=myers",
-                "--inter-hunk-context=0",
-                "--indent-heuristic",
-                "--find-renames",
-                "--submodule=short",
-                "--ignore-submodules=none",
-                "-U3",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                f"{base_sha}...{head_sha}",
-            ],
-            cwd=clone,
-            env=env,
-        )
+        patch = git([*_DIFF_FLAGS, f"{base_sha}...{head_sha}"], cwd=clone, env=env)
         commits = git(["log", "--format=%h %s", f"{base_sha}..{head_sha}"], cwd=clone, env=env)
         inputs = worktree / ".pr-duet"
         inputs.mkdir()
         (inputs / "diff.patch").write_text(patch, encoding="utf-8", newline="")  # keep a bare \r as it is
         (inputs / "commits.txt").write_text(commits, encoding="utf-8")
+        scope: dict = {"mode": "full", "since": None}
+        delta_since = None
+        if since is not None:
+            delta_files = (inputs / "delta.patch", inputs / "delta-commits.txt")
+            try:
+                delta_patch, delta_commits, sha = _delta(clone, since, base_sha, head_sha, env)
+                # The PR diff may be clean of it: a secret an earlier head added and this one removed.
+                if scan_secrets(delta_patch) or scan_secrets(delta_commits):
+                    raise ValueError("what changed since it contains what looks like a secret")
+                delta_files[0].write_text(delta_patch, encoding="utf-8", newline="")
+                delta_files[1].write_text(delta_commits, encoding="utf-8")
+                delta_since, scope = sha, {"mode": "delta", "since": sha}
+            except Exception as e:  # an OSError from git (argv too long) or a write: the review goes on without it
+                for f in delta_files:
+                    f.unlink(missing_ok=True)  # a failure here ends the run: no reviewer may read a partial file
+                why = str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {str(e)[:300]}"
+                warnings.append(f"--since ignored, no focus section: {why}")
     except Exception:
         remove_worktree(clone, worktree)
         raise
-    return Checkout(clone, worktree, base_sha, head_sha, patch, commits, removed, warnings)
+    return Checkout(clone, worktree, base_sha, head_sha, patch, commits, removed, warnings, delta_since, scope)
 
 
 # the directory name run.py gives a worktree: tempfile.mkdtemp(prefix=f"pr-duet-{number}-{head[:12]}-")

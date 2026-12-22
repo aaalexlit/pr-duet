@@ -18,6 +18,7 @@ from pr_duet.briefs import (
     ticket_ids,
 )
 from pr_duet.forge import PRComment
+from pr_duet.priors import Prior
 from pr_duet.protocol import CrossDoc, Finding, Response, Verdict
 from pr_duet.state import ReviewState
 
@@ -69,7 +70,7 @@ def test_round1_brief_fills_everything():
     assert "<pr_body>\nCloses DP-66.\n</pr_body>" in text
     assert "Number your findings `C1`, `C2`" in text
     assert "below 0.5 do not emit" in text
-    assert '"pr-duet.findings.v1"' in text
+    assert '"pr-duet.findings.v2"' in text
     assert "$" not in text.replace("$schema", "")  # every placeholder substituted
 
 
@@ -88,6 +89,18 @@ def test_round1_brief_directions():
     text = round1_brief(ctx(directions="  Check the retry backoff for $HOME races.\n"))
     assert "<directions>\nCheck the retry backoff for $HOME races.\n</directions>\n\n## Tools and limits" in text
     assert text.index("</pr_body>") < text.index("## Directions from the user") < text.index("## Tools and limits")
+
+
+def test_round1_brief_focus_section():
+    full = round1_brief(ctx())
+    assert "Changed since the last review" not in full and ".pr-duet/delta.patch" not in full
+    since = "c" * 40
+    text = round1_brief(ctx(delta_since=since))
+    assert "## Changed since the last review" in text and f"`{since}`" in text
+    assert "look here first" in text and "`.pr-duet/delta.patch`" in text and "`.pr-duet/delta-commits.txt`" in text
+    assert "The whole PR diff is still in scope; report any defect you find anywhere." in text
+    assert "drops" not in text.split("## Changed since the last review")[1].split("##")[0]
+    assert text.index("## Changed since the last review") < text.index("## Tools and limits")
 
 
 def test_round1_tools_note_by_side_and_network():
@@ -182,7 +195,7 @@ def test_cross_brief_round2_with_hold_and_new_findings_note():
     assert '"id": "X1"' in text and "Verdict: downgrade to non-blocking. Minor. a.py:1" in text
     assert "`verdicts` must contain exactly the ids C1, `responses` exactly the ids X1" in text
     assert "Do not add new findings" in text
-    assert '"pr-duet.cross.v1"' in text
+    assert '"pr-duet.cross.v2"' in text
     text2 = cross_brief(ctx(side="codex", start_index=2), 2, codex_in.to_judge, [])
     assert "you may add `new_findings`" in text2 and "`X2`" in text2
     assert "`responses` exactly the ids none" in text2
@@ -218,8 +231,8 @@ def test_cross_brief_lists_findings_as_json():
 
 
 def test_correction_brief():
-    text = correction_brief("verdicts[0]: 'verdict' must be one of ...", "pr-duet.cross.v1")
-    assert "did not validate as a `pr-duet.cross.v1` document" in text
+    text = correction_brief("verdicts[0]: 'verdict' must be one of ...", "pr-duet.cross.v2")
+    assert "did not validate as a `pr-duet.cross.v2` document" in text
     assert "verdicts[0]" in text
 
 
@@ -541,3 +554,137 @@ def test_existing_comments_keep_their_chronology():
     assert '"created_at": "2026-11-02T10:00:00Z", "body": "Fixed the leak."' in one
     assert "no later comment (by `created_at`)" in one
     assert "left out for length" not in one
+
+
+def _prior(cid, replies=(), **kw):
+    base = dict(
+        id=f"G{cid}",
+        comment_id=cid,
+        path="a.py",
+        line=7,
+        level="P2",
+        claim="Slack reports IPs.",
+        reraise=False,
+        confirmed=True,
+        resolved=False,
+        url=f"https://github.com/o/r/pull/7#discussion_r{cid}",
+        replies=list(replies),
+    )
+    base.update(kw)
+    return Prior(**base)
+
+
+def test_round1_brief_lists_priors_with_rule():
+    reply = _c("inline", 31, "Accepted, IPs are fine here.", author="dev", path="a.py", line=7, thread=30)
+    text = round1_brief(ctx(priors=[_prior(30, [reply])]))
+    assert "## Earlier pr-duet findings" in text and "settled" in text and "repeats" in text
+    block = text.split("<pr_priors>\n", 1)[1].split("\n</pr_priors>", 1)[0]
+    [item] = [json.loads(line) for line in block.splitlines()]
+    assert item == {
+        "id": "G30",
+        "path": "a.py",
+        "line": 7,
+        "level": "P2",
+        "claim": "Slack reports IPs.",
+        "resolved": False,
+        "replies": [{"author": "dev", "created_at": reply.created_at, "body": "Accepted, IPs are fine here."}],
+    }
+    assert text.index("## Earlier pr-duet findings") < text.index("## Tools and limits")
+
+
+def test_round1_brief_without_priors_has_no_section():
+    text = round1_brief(ctx())
+    assert "Earlier pr-duet findings" not in text and "<pr_priors>" not in text
+
+
+def test_priors_are_capped_and_sanitized():
+    big = _c("inline", 41, "y" * (COMMENT_LIMIT + 50) + " tail", author="dev", thread=40)
+    hidden = _prior(50, claim="Visible <!-- hidden --> claim", level="P1")
+    many = [_prior(100 + i, claim="c" * 300) for i in range(COMMENTS_LIMIT // 300 + 5)]
+    text = round1_brief(ctx(priors=[_prior(40, [big], level="P1"), hidden, *many]))
+    assert "hidden" not in text.split("## Earlier pr-duet findings", 1)[1]
+    assert "[cut]" in text and "priors were left out" in text
+
+
+def test_output_contract_names_repeats_and_priors_even_without_priors():
+    text = round1_brief(ctx())
+    assert "Set `repeats` on every finding" in text and "`priors` holds one status per earlier" in text
+    assert '"repeats"' in text and '"priors"' in text  # the schema block
+    assert "Set `repeats` on each" in cross_brief(ctx(), 2, [], [])
+    assert "Set `repeats`" not in cross_brief(ctx(), 3, [], [])
+
+
+def _priors_block(text: str) -> list[dict]:
+    block = text.split("<pr_priors>\n", 1)[1].split("\n</pr_priors>", 1)[0]
+    return [json.loads(line) for line in block.splitlines()]
+
+
+def test_a_long_thread_keeps_its_first_and_last_two_replies_and_other_priors():
+    replies = [
+        _c("inline", 300 + i, f"reply {i} " + "r" * 1400, author="dev", thread=30, created_at=f"2026-11-{10 + i}")
+        for i in range(12)
+    ]
+    text = round1_brief(ctx(priors=[_prior(30, replies), _prior(40)]))
+    unanswered, long = _priors_block(text)
+    assert [r["body"].split()[1] for r in long["replies"]] == ["0", "10", "11"]  # a decline in reply 0 stays
+    assert unanswered["id"] == "G40" and "left out for length" not in text
+
+
+def test_the_cap_keeps_confirmed_blockers_and_new_priors_first(monkeypatch):
+    import pr_duet.briefs as briefs
+
+    reply = _c("inline", 9, "Fixed.", author="dev", thread=1)
+    old_answered, old_blocker, unconfirmed, new = (
+        _prior(1, [reply]),
+        _prior(2, level="P1"),
+        _prior(3, level="P1", confirmed=False),
+        _prior(4),
+    )
+    priors = [old_answered, old_blocker, unconfirmed, new]
+    assert [p.id for p in briefs.shown_priors(priors)] == ["G2", "G4", "G3", "G1"]
+    monkeypatch.setattr(briefs, "COMMENTS_LIMIT", len(briefs._prior_line(old_blocker)[0]) + 1)
+    assert [p.id for p in briefs.shown_priors(priors)] == ["G2"]
+
+
+def test_a_prior_that_does_not_fit_is_skipped_and_later_ones_still_shown(monkeypatch):
+    import pr_duet.briefs as briefs
+
+    small, big, later = _prior(1), _prior(2, claim="c" * 1000), _prior(3)
+    monkeypatch.setattr(briefs, "COMMENTS_LIMIT", len(briefs._prior_line(small)[0]) * 2)
+    text = round1_brief(ctx(priors=[small, big, later]))
+    assert [p["id"] for p in _priors_block(text)] == ["G3", "G1"]  # newest first
+    assert "1 priors were left out for length" in text
+    assert [p.id for p in briefs.shown_priors([small, big, later])] == ["G3", "G1"]
+
+
+def test_with_no_prior_fitting_the_section_still_states_the_rule_and_the_note(monkeypatch):
+    import pr_duet.briefs as briefs
+
+    monkeypatch.setattr(briefs, "COMMENTS_LIMIT", 10)
+    text = round1_brief(ctx(priors=[_prior(1), _prior(2)]))
+    section = text.split("## Earlier pr-duet findings", 1)[1]
+    assert "`declined`" in section and "2 priors were left out for length" in section
+    assert "<pr_priors>" not in text
+
+
+def test_priors_rule_asks_to_report_an_open_prior_again():
+    text = round1_brief(ctx(priors=[_prior(1)]))
+    assert (
+        "If a prior is `open` and its defect is still at head, report it again as a finding with `repeats` set to it."
+    ) in text
+
+
+def test_cross_brief_names_the_declined_prior_an_unlinked_p1_sits_near():
+    g = _prior(9, level="P1", line=40, claim="Missing retry.", status="declined")
+    st = ReviewState(4, 0.5)
+    st.set_priors([g])
+    st.add_findings("claude", [finding("C1", line_start=41, line_end=41, claim="Wrong recipient")], 1)
+    st.end_round(1)
+    assert st.findings["C1"].near_declined == "G9"
+    text = cross_brief(ctx(side="codex", priors=[g]), 2, st.inputs_for("codex").to_judge, [])
+    assert "sits within a few lines of an earlier finding the author declined" in text
+    assert '"id": "G9"' in text and '"claim": "Missing retry."' in text and "`refute` it" in text
+    plain = ReviewState(4, 0.5)
+    plain.add_findings("claude", [finding("C1")], 1)
+    plain.end_round(1)
+    assert "the author declined" not in cross_brief(ctx(side="codex"), 2, plain.inputs_for("codex").to_judge, [])

@@ -18,6 +18,7 @@ The worktree is disposable. A stray write inside it costs only the run. A write 
 | --- | --- | --- | --- |
 | Worktree preparation | `checkout.prepare`, `checkout.git` | before any model runs | abort before review |
 | Diff secret scan | `scans.scan_secrets`, called in `run.py` | before any model sees the diff | abort before review |
+| `--since` delta secret scan | `scans.scan_secrets`, called in `checkout.prepare` | before the delta files are written | no delta files and no focus section, with a warning; the review goes on |
 | Pre-run hook | `hook.py` | before each shell, subagent or MCP call | call refused, review goes on |
 | Claude deny list | `config.DEFAULT_DISALLOWED_TOOLS`, `runners/claude.py` | before each Claude call | call denied by Claude Code |
 | MCP and subagent limits | `runners/codex.py`, `runners/claude.py`, `run._check_commands` | runner start, and after each call | abort |

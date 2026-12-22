@@ -5,7 +5,7 @@ description: Use when the user wants pr-duet run repeatedly on their own pull re
 
 # pr-duet review-fix loop
 
-You are the orchestrator. Every review and every fix runs in a fresh subagent (Agent tool, `general-purpose`), so each starts with a clean context. You never read the diff, never review, and never edit code. You read `review.md` and the code it cites only in **Triage**. Otherwise you keep only what the subagents reply. Besides the git and gh setup in **Before cycle 1** and the cleanup in **Finish**, the one command you run yourself is the final `pr-duet post`.
+You are the orchestrator. Every review and every fix runs in a fresh subagent (Agent tool, `general-purpose`), so each starts with a clean context. You never read the diff, never review, and never edit code. You read `review.md` and the code it cites only in **Triage**. Otherwise you keep only what the subagents reply. Besides the git and gh setup in **Before cycle 1**, reading an earlier comment in **Triage** and the cleanup in **Finish**, the one command you run yourself is the final `pr-duet post`.
 
 ## Arguments
 
@@ -65,10 +65,11 @@ Keep one directions text for the whole run:
 > Run this command and nothing else. Do not fix, edit or post anything.
 > `<pin> pr-duet review <url> --dry-run --max-rounds <rounds> [--directions '<directions>'] > RUN/cycle-N/review.md 2> RUN/cycle-N/stderr.txt; echo $? > RUN/cycle-N/exit`
 > It takes many minutes, longer than a foreground call allows. Start it with `run_in_background` and `timeout: 7200000`, the longest a background command may run. The default background timeout stops it after 10 minutes, which a multi-round review often exceeds. Wait with Monitor (load it with ToolSearch if it is deferred), using an until-loop on `RUN/cycle-N/exit` existing. Start a new wait if Monitor times out, but only while the background command is still running. If it has ended and `RUN/cycle-N/exit` does not exist, stop waiting and reply that the exit code is missing.
-> Reply with only: the exit code, and the P0, P1, P2 and unconfirmed-or-disputed counts from the `| Level | Count |` table in `review.md`. If the exit code is not 0, add the last 20 lines of `stderr.txt`.
+> Reply with only: the exit code, and the P0, P1, P2 and unconfirmed-or-disputed counts from the `| Level | Count |` table in `review.md`. A clean review has no table: if `review.md` has none and its second line starts with `pr-duet found no issues`, reply with every count as 0. Also reply with every line of `review.md` that starts with `Not checked:`, or "none". If the exit code is not 0, add the last 20 lines of `stderr.txt`.
 
 Then decide:
 - Exit code not 0, or missing: stop the loop and report the reason. Exit 3 means this head already has a pr-duet review. Exit 1 with "is closed" or "is merged" in `stderr.txt` means the PR is no longer open. In either case, rerun with `--force` only if the user asks.
+- Any `Not checked:` line: pr-duet could not check some earlier blockers, so the review is incomplete whatever the counts say. Stop the loop, show the user those lines and ask whether to go to **Finish**.
 - P0 + P1 + P2 = 0: the PR is clean. Go to **Finish**. Disputed findings are counted inside P0 to P2.
 - N = `cycles`: go to **Finish** without fixing.
 - P0 + P1 = 0, `triage` is not 0, and each of the last `triage` reviews, this one included, had P0 + P1 = 0: go to **Triage**. A review with any P0 or P1 breaks the run of P2-only reviews.
@@ -76,7 +77,7 @@ Then decide:
 
 **2. Fix subagent.** Working directory: `WT`. Brief:
 
-> You are addressing a code review on PR <url>, branch `<headRefName>`, checked out at `<WT>`. Work only in `<WT>`; use `git -C <WT>` for every git command. The review is in `RUN/cycle-N/review.md`. If the `superpowers:receiving-code-review` skill is available, invoke it and follow it. Check each finding against the code before acting, including unconfirmed or disputed ones. Fix the valid ones and decline the wrong ones with a reason. Follow the repo's CLAUDE.md for tests, lint and commit style, and run its tests before committing. If you fixed anything, commit and run `<pin> git -C <WT> push origin 'HEAD:refs/heads/<headRefName>'`, with that explicit refspec and nothing else, so `push.default` cannot push other branches; never force-push. If you fixed nothing, do not commit or push. Write `RUN/cycle-N/fixes.md` with one line per finding: `fixed <file:line> <what changed>` or `declined <file:line> <claim> - <reason>`.
+> You are addressing a code review on PR <url>, branch `<headRefName>`, checked out at `<WT>`. Work only in `<WT>`; use `git -C <WT>` for every git command. The review is in `RUN/cycle-N/review.md`. A line under `### Still open from earlier reviews` with no evidence under it is an earlier finding: read it with `<pin> gh api --hostname <HOST> repos/<owner>/<repo>/pulls/comments/<id>`, where `<id>` is the number after `discussion_r` in its link. If the `superpowers:receiving-code-review` skill is available, invoke it and follow it. Check each finding against the code before acting, including unconfirmed or disputed ones. Fix the valid ones and decline the wrong ones with a reason. Follow the repo's CLAUDE.md for tests, lint and commit style, and run its tests before committing. If you fixed anything, commit and run `<pin> git -C <WT> push origin 'HEAD:refs/heads/<headRefName>'`, with that explicit refspec and nothing else, so `push.default` cannot push other branches; never force-push. If you fixed nothing, do not commit or push. Write `RUN/cycle-N/fixes.md` with one line per finding: `fixed <file:line> <what changed>` or `declined <file:line> <claim> - <reason>`.
 > [Only after **Triage**:] Address only these findings: <file:line list>. Leave the code for every other finding unchanged, and write each as `deferred <file:line>` in `fixes.md`.
 > Reply with only: the fixed count; each declined finding as `<file:line> <one-line claim> - <reason>`; whether tests passed; whether the push succeeded.
 
@@ -89,7 +90,7 @@ Then decide:
 
 Reviews that keep finding only P2 issues usually mean the PR has nothing blocking left. Each further cycle costs a full review and a fix, often for a nit. Triage decides which P2 findings are worth that.
 
-1. Read the findings in `RUN/cycle-N/review.md`. Read the code a finding cites in `WT` only when its evidence in `review.md` does not settle the label. Read only; edit nothing and run no tests.
+1. Read the findings in `RUN/cycle-N/review.md`. A line under `### Still open from earlier reviews` with no evidence under it is an earlier finding: read it as the fix brief says. Read the code a finding cites in `WT` only when its evidence in `review.md` does not settle the label. Read only; edit nothing and run no tests.
 2. Label each finding:
    - `fix`: a defect a user or caller can hit, such as a wrong result, a crash, lost data, a security gap or a broken contract. It has a concrete trigger that the current code allows, and a small, local fix. A doc that a skill, script or agent follows as instructions, and that this PR made wrong, is a `fix` too: the next run follows the wrong rule.
    - `skip`: style, naming, wording, prose docs and comments for human readers, extra tests, refactors, defensive checks for input that cannot occur, hypothetical edge cases, or a point already declined or deferred.

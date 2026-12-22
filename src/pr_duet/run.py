@@ -21,11 +21,22 @@ from typing import Callable, Iterator, Mapping, TextIO, TypeVar
 
 from pr_duet import checkout as co
 from pr_duet import forge
-from pr_duet.briefs import BriefContext, correction_brief, cross_brief, round1_brief, standards_present, ticket_ids
+from pr_duet.briefs import (
+    BriefContext,
+    correction_brief,
+    cross_brief,
+    round1_brief,
+    shown_priors,
+    standards_present,
+    ticket_ids,
+)
 from pr_duet.config import AIRGAP_ALLOWED_TOOLS, AIRGAP_DISALLOWED_TOOLS, STYLES, Config, gh_user_for, repo_link_for
 from pr_duet.diff import parse_new_side
 from pr_duet.hook import CLAUDE_CHILD_AGENT_TOOLS, codex_config, mcp_allowed
 from pr_duet.hook import settings as hook_settings
+from pr_duet.priors import Prior
+from pr_duet.priors import build as build_priors
+from pr_duet.priors import record as prior_record
 from pr_duet.protocol import (
     CROSS_SCHEMA,
     CROSS_SCHEMA_NAME,
@@ -75,6 +86,7 @@ class RunOptions:
     event: str | None = None
     style: str | None = None  # None: the config's style_own or style_others
     directions: str | None = None  # what the user wants the reviewers to pay attention to
+    since: str | None = None  # an earlier head: the brief points the reviewers at what changed since it first
     repo_dir: Path | None = None
     out_dir: Path | None = None
     cwd: Path = field(default_factory=Path.cwd)
@@ -83,12 +95,15 @@ class RunOptions:
 @dataclass
 class PostOptions:
     """`pr-duet post`: publish the review a `--dry-run` rendered for the PR's current head, as it was printed,
-    or in the other style when `style` names it."""
+    or in the other style when `style` names it. `blocking_only` posts the variant that leaves out what does not
+    block; `followups` posts what that variant left out. The two are exclusive."""
 
     target: str
     event: str | None = None
     style: str | None = None
     force: bool = False
+    blocking_only: bool = False
+    followups: bool = False
     out_dir: Path | None = None
     cwd: Path = field(default_factory=Path.cwd)
 
@@ -173,11 +188,15 @@ def suggest_event(state: ReviewState) -> str:
 
     See docs/github.md, Review event and the gate.
     """
-    introduced = [fs for fs in state.findings.values() if not fs.pre_existing]
+    introduced = [fs for fs in state.posted() if not fs.pre_existing]  # what the review lists, no more
+    if state.carried():  # an earlier confirmed blocker still open, listed under "Still open from earlier reviews"
+        return "request-changes"
     if any(fs.status == "agreed" and fs.finding.severity == "blocking" for fs in introduced):
         return "request-changes"
     if not any(fs.status in ("agreed", "disputed") for fs in introduced) and not state.active():
-        return "approve"
+        # an earlier confirmed blocker the brief left out for length, or pr-duet's earlier comments that could not
+        # be read, were not checked: one may still be open
+        return "comment" if state.unchecked() or state.priors_unread else "approve"
     return "comment"
 
 
@@ -193,6 +212,7 @@ class _Run:
             "pr": asdict(info),
             "config": asdict(cfg),
             "checkout": {},
+            "scope": None,
             "rounds": {},
             "state": None,
             "review": None,
@@ -388,14 +408,17 @@ def _marked(body: str) -> bool:
     return body.startswith(("<!-- pr-duet head=", "<!-- pr-duet:"))
 
 
-def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple[list[forge.PRComment], int, dict]:
+def _existing_comments(
+    gh: forge.Gh, target: forge.Target, err: TextIO
+) -> tuple[list[forge.PRComment], int, dict, list[Prior]]:
     """The comments already on the PR that the reviewers get as already raised, how many were withheld for a
-    failed write check, and what run.json records about them. Only users with write access count: anyone can
-    comment on a public PR, and a comment is text a stranger puts in front of both models. pr-duet's own earlier reviews are left out: carrying them to a new head is a
-    separate step, and as "already raised" they would keep a rerun from raising a finding nobody fixed. Its inline
-    comments are known by their marker, or, in the facts style that has none, by the marked review they came with.
-    A comment
-    pr-duet cannot read costs the reviewers that context, not the run.
+    failed write check, what run.json records about them, and pr-duet's own earlier inline comments as priors.
+    Only users with write access count: anyone can comment on a public PR, and a comment is text a stranger puts
+    in front of both models. pr-duet's own inline comments are known by their marker, or, in the facts style that
+    has none, by the marked review they came with. They are not "already raised" (that would keep a rerun from
+    raising a finding nobody fixed) but priors (`priors.py`), and the replies by writers in their threads go to
+    the prior, not to the comments. pr-duet's own review bodies are left out. A comment pr-duet cannot read costs
+    the reviewers that context, not the run.
 
     Write access is asked per author. The endpoint answers only an account that can push to the repository, so
     once it refuses (can_write None), nobody else is asked and each comment left unsettled is judged by its own
@@ -406,20 +429,28 @@ def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple
         fetched = forge.pr_comments(gh, target)
     except forge.ForgeError as e:
         _say(err, f"could not read the PR's existing comments; reviewing without them ({str(e).splitlines()[0]})")
-        return [], 0, {"error": str(e)}
+        return [], 0, {"error": str(e), "priors_unread": True}, []
     # an inline comment in the facts style carries no marker of its own, so it is known by the marked review it was
-    # posted with
-    own_reviews = {c.id for c in fetched if c.kind == "review" and c.id and _marked(c.body)}
-    others = [c for c in fetched if not _marked(c.body) and not (c.kind == "inline" and c.review_id in own_reviews)]
+    # posted with. A marker is text anyone can type, so a marked comment or review counts as pr-duet's only when its
+    # author passes the write check below, like any other comment; otherwise it is dropped (not a prior, not kept).
+    marked_reviews = {c.id for c in fetched if c.kind == "review" and c.id and _marked(c.body)}
+    own_inline = [
+        c
+        for c in fetched
+        if c.kind == "inline" and (_marked(c.body) or c.review_id in marked_reviews) and c.thread in (None, c.id)
+    ]
+    others = [c for c in fetched if not _marked(c.body) and not (c.kind == "inline" and c.review_id in marked_reviews)]
+    marked_all = [c for c in fetched if _marked(c.body) or (c.kind == "inline" and c.review_id in marked_reviews)]
     # Whether each inline thread is resolved: a resolved thread whose fix did not take must still be reported, so
     # the reviewers skip only an open one. A read that fails leaves every thread unknown, which they treat as
     # maybe resolved: a failure costs a repeated comment, never a missed defect.
     resolution = "none"  # no inline comment, so no thread to ask about
-    if any(c.kind == "inline" for c in others):
+    if any(c.kind == "inline" for c in others + own_inline):
         try:
             resolved = forge.thread_resolution(gh, target)
             resolution = "read"
             others = [replace(c, resolved=resolved.get(c.id)) if c.kind == "inline" else c for c in others]
+            own_inline = [replace(c, resolved=resolved.get(c.id)) for c in own_inline]
         except forge.ForgeError as e:
             resolution = "error"
             _say(
@@ -429,7 +460,7 @@ def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple
     writers: dict[str, bool | None] = {}
     unchecked: list[str] = []  # the check failed: not known to lack write access, and left out all the same
     fallback = False
-    for login in dict.fromkeys(c.author for c in others):
+    for login in dict.fromkeys(c.author for c in others + marked_all):
         if fallback:
             writers[login] = None
             continue
@@ -443,13 +474,22 @@ def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple
                 f"could not check whether {login} has write access; leaving their comments out ({str(e).splitlines()[0]})",
             )
         fallback = writers[login] is None
-    kept = [
-        c
-        for c in others
-        if writers[c.author] or (writers[c.author] is None and c.association in forge.TRUSTED_ASSOCIATIONS)
-    ]
+
+    def trusted(c: forge.PRComment) -> bool:
+        return bool(writers[c.author]) or (writers[c.author] is None and c.association in forge.TRUSTED_ASSOCIATIONS)
+
+    kept = [c for c in others if trusted(c)]
+    own_inline = [c for c in own_inline if trusted(c)]
+    own_ids = {c.id for c in own_inline}
+    replies = [c for c in kept if c.kind == "inline" and c.thread in own_ids and c.id not in own_ids]
+    kept = [c for c in kept if not (c.kind == "inline" and c.thread in own_ids)]
+    priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}")
     withheld = sum(c.author in unchecked for c in others)
-    no_write = sorted({c.author for c in others} - {c.author for c in kept} - set(unchecked))
+    # a marked comment whose author's check failed may be one of pr-duet's earlier findings, now left out
+    priors_unread = any(c.author in unchecked for c in marked_all)
+    if priors_unread:
+        _say(err, "could not check the authors of some earlier pr-duet comments; their findings were not checked")
+    no_write = sorted({c.author for c in others + marked_all if not trusted(c)} - set(unchecked))
     if fallback:
         _say(
             err,
@@ -464,11 +504,14 @@ def _existing_comments(gh: forge.Gh, target: forge.Target, err: TextIO) -> tuple
         {
             "fetched": len(fetched),
             "kept": len(kept),
+            "priors": len(priors),
             "no_write_access": no_write,
             "unchecked": sorted(unchecked),
             "write_check": "author_association" if fallback else "permission",
             "threads": resolution,
+            "priors_unread": priors_unread,
         },
+        priors,
     )
 
 
@@ -527,7 +570,8 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
         try:
             run = _Run(rdir, target, info, cfg)
             run.data["directions"] = opts.directions
-            pr_comments, withheld, run.data["pr_comments"] = _existing_comments(gh, target, err)
+            pr_comments, withheld, run.data["pr_comments"], priors = _existing_comments(gh, target, err)
+            run.data["priors"] = [prior_record(p) for p in priors]
             run.save()
             clone = _resolve_clone(opts, target, root, err, gh.env)
             fetched = co.fetch_pr(clone, target.number, info.base_ref, env=gh.env)
@@ -547,7 +591,8 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 # a copy in the worktree could leak through. Nothing from [repos].link goes in.
                 _say(err, f"network off: trusted files not copied ({', '.join(link.link)})")
                 link = None
-            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env)
+            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env, since=opts.since)
+            run.data["scope"] = checkout.scope
             run.data["checkout"] = {
                 "clone": str(clone),
                 "worktree": str(worktree),
@@ -566,6 +611,8 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
             run.save()
 
             state = ReviewState(cfg.max_rounds, cfg.min_confidence)
+            state.set_priors(priors)
+            state.priors_unread = bool(run.data["pr_comments"].get("priors_unread"))
             # The reviewers' own gh calls read GitHub as the run's account too, whichever account is active,
             # through a config dir in the owner-only run dir: outside the worktree and its caches, where a
             # sandboxed reviewer command may write, and removed when the run ends (a crashed run's copy, token
@@ -588,6 +635,8 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 directions=opts.directions or "",
                 comments=pr_comments,
                 withheld=withheld,
+                priors=priors,
+                delta_since=checkout.since,
                 # what the runner kept on, not what the config asked for: a server Codex lacks has no tools
                 codex_mcp_tools=list(getattr(runners["codex"], "mcp_tools", [])),
             )
@@ -714,8 +763,17 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                     run.data["rounds"][str(round_no)][side]["resume_failed"] = resume_failed
                 return doc
 
+            prior_ids = frozenset(p.id for p in shown_priors(priors))
+            left_out = [p.id for p in priors if p.id not in prior_ids and p.confirmed and p.level in ("P0", "P1")]
+            if left_out:
+                _say(
+                    err,
+                    f"{len(left_out)} earlier confirmed P0/P1 findings were left out of the brief for length and are "
+                    f"not checked this run: {_shown(left_out)}",
+                )
+
             def parse_findings_for(side):
-                return lambda raw: parse_findings(_require(raw), side)
+                return lambda raw: parse_findings(_require(raw), side, prior_ids=prior_ids)
 
             def sides(jobs: dict, before: dict) -> dict:
                 """Both reviewers, then the tripwire: on a failure as well, since the CLI that failed or was
@@ -742,6 +800,9 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 )
             docs = sides(jobs, before)
             _tripwire(before, co.fingerprint_after(worktree, before))
+            # settle the priors first: add_findings drops what re-raises a declined one
+            state.settle_priors({side: docs[side].priors for side in SIDES}, shown=prior_ids)
+            run.data["priors"] = state.prior_records()
             for side in SIDES:
                 state.add_findings(side, docs[side].findings, 1)
                 run.data["rounds"]["1"][side]["summary"] = docs[side].summary
@@ -766,9 +827,11 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                     vids = {fs.finding.id for fs in inputs[side].to_judge}
                     rids = {fs.finding.id for fs in inputs[side].to_answer}
                     mine = {fid for fid, fs in state.findings.items() if fs.side == side}
-                    parse = (lambda s, v, r, o: lambda raw: parse_cross(_require(raw), s, v, r, own_ids=o))(
-                        side, vids, rids, mine
-                    )
+                    parse = (
+                        lambda s, v, r, o: (
+                            lambda raw: parse_cross(_require(raw), s, v, r, own_ids=o, prior_ids=prior_ids)
+                        )
+                    )(side, vids, rids, mine)
                     jobs[side] = partial(call, side, round_no, brief, CROSS_SCHEMA, CROSS_SCHEMA_NAME, parse)
                 cross_docs = sides(jobs, before)
                 _tripwire(before, co.fingerprint_after(worktree, before))
@@ -778,6 +841,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 run.data["state"] = state.to_dict()
                 run.save()
 
+            run.data["priors"] = state.prior_records()  # `carried` follows what the rounds left posted
             # render, in every style: `post --style` publishes the one the dry run did not print
             style = opts.style or (cfg.style_own if own else cfg.style_others)
             dm = parse_new_side(checkout.patch)
@@ -788,23 +852,49 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 ", ".join(models["codex"]) or cfg.codex_model,
             )
             styles = {}
+            # the same state, map and meta: a comment in two variants is the same bytes in each
+            blocking_only = {}
+            followups = {}  # what blocking_only leaves out, to post after it
             for s in STYLES:
                 r = render_review(state, dm, meta, s)
                 styles[s] = {"body": r.body, "comments": r.comments, "in_body": r.in_body}
+                b = render_review(state, dm, meta, s, blocking_only=True)
+                blocking_only[s] = {"body": b.body, "comments": b.comments, "in_body": b.in_body}
+                f = render_review(state, dm, meta, s, followups=True)
+                followups[s] = {"body": f.body, "comments": f.comments, "in_body": f.in_body}
             rendered = styles[style]
             preview = _preview(rendered["body"], rendered["comments"])
             (rdir / "review.md").write_text(preview)
             run.data["review"] = {**styles[style], "style": style}
             run.data["styles"] = styles
+            run.data["blocking_only"] = blocking_only
+            run.data["followups"] = followups
             run.data["log"] = state.log
             run.save()
             # A steered reviewer could quote a credential it read in the worktree (a trusted copy, a file the PR
             # adds): the posted review is an outbound channel no sandbox or network setting closes. Same scan as
             # the diff, on the text about to go out in either style; the artifacts above stay for inspection.
-            hits = scan_secrets("\n".join(_preview(v["body"], v["comments"]) for v in styles.values()))
+            hits = scan_secrets(
+                "\n".join(
+                    _preview(v["body"], v["comments"])
+                    for v in (*styles.values(), *blocking_only.values(), *followups.values())
+                )
+            )
             if hits:
-                # review.md holds the selected style only; a hit only in the other one is in run.json's "styles"
-                where = rdir / "review.md" if scan_secrets(preview) else f'{rdir / "run.json"} under "styles"'
+                # review.md holds the selected style only; a hit elsewhere is in run.json, under the first key
+                # whose variants hold it
+                where = rdir / "review.md"
+                if not scan_secrets(preview):
+                    groups = (("styles", styles), ("blocking_only", blocking_only), ("followups", followups))
+                    key = next(
+                        (
+                            k
+                            for k, variants in groups
+                            if scan_secrets("\n".join(_preview(v["body"], v["comments"]) for v in variants.values()))
+                        ),
+                        "styles",  # a hit only across two texts' join: run.json holds them all
+                    )
+                    where = f'{rdir / "run.json"} under "{key}"'
                 raise Abort(
                     f"the rendered review contains what looks like a secret ({_shown(hits)}); nothing posted. "
                     f"It is in {where}"
@@ -817,7 +907,16 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 # what `post` publishes, kept apart from run.json: the next run of this head rewrites that from its
                 # start, and its own review, never printed, must not take the place of the one the user read
                 (rdir / "dry-run.json").write_text(
-                    json.dumps({"review": run.data["review"], "styles": styles}, indent=2, default=str)
+                    json.dumps(
+                        {
+                            "review": run.data["review"],
+                            "styles": styles,
+                            "blocking_only": blocking_only,
+                            "followups": followups,
+                        },
+                        indent=2,
+                        default=str,
+                    )
                 )
                 return EXIT_OK
 
@@ -842,7 +941,14 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 f"reviewing; nothing posted. This run's review is in {rdir / 'review.md'}",
                 moved="the PR head moved while reviewing; nothing posted. Rerun on the new head",
             )
-            run.data["post"] = {"event": event, "style": style, "url": url, "comments": n_comments}
+            run.data["post"] = {
+                "event": event,
+                "style": style,
+                "blocking_only": False,
+                "followups": False,
+                "url": url,
+                "comments": n_comments,
+            }
             run.data["status"] = "posted"
             run.save()
             print(url or target.url, file=out)
@@ -875,6 +981,8 @@ def _post(opts: PostOptions, cfg: Config, gh: forge.Gh, out: TextIO, err: TextIO
     if opts.event is not None and opts.event not in forge.EVENTS:
         raise UsageError(f"--event must be one of {', '.join(forge.EVENTS)}")
     _check_style(opts.style)
+    if opts.blocking_only and opts.followups:
+        raise UsageError("--followups and --blocking-only cannot be combined: post one, then the other")
     try:
         target = forge.parse_target(opts.target, co.origin_url(opts.cwd))
     except forge.ForgeError as e:
@@ -907,6 +1015,17 @@ def _post(opts: PostOptions, cfg: Config, gh: forge.Gh, out: TextIO, err: TextIO
                     f"the dry run of head {info.head_sha[:12]} saved no {opts.style} review; "
                     f"run `pr-duet review {target.url} --dry-run --style {opts.style}`"
                 )
+        style = opts.style or review.get("style")
+        for flag, key, name in (
+            (opts.blocking_only, "blocking_only", "blocking-only"),
+            (opts.followups, "followups", "follow-ups"),
+        ):
+            if flag:
+                review = ((data.get(key) or {}).get(style) or {}) if style else {}
+                if not review.get("body"):
+                    raise Abort(
+                        f"the dry run of head {info.head_sha[:12]} saved no {name} review; run the review again"
+                    )
         lock = rdir / ".lock"
         _take_lock(lock, err)
         try:
@@ -929,7 +1048,9 @@ def _post(opts: PostOptions, cfg: Config, gh: forge.Gh, out: TextIO, err: TextIO
             )
             data["post"] = {
                 "event": event,
-                "style": opts.style or review.get("style"),
+                "style": style,
+                "blocking_only": opts.blocking_only,
+                "followups": opts.followups,
                 "url": url,
                 "comments": n_comments,
             }

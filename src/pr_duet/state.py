@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 
-from pr_duet.protocol import ORIGINS, OTHER, PREFIX, SEVERITIES, CrossDoc, Finding, Response, Verdict
+from pr_duet.priors import Prior
+from pr_duet.priors import record as prior_record
+from pr_duet.protocol import ORIGINS, OTHER, PREFIX, SEVERITIES, CrossDoc, Finding, PriorStatus, Response, Verdict
 
 TERMINAL = ("agreed", "merged", "withdrawn", "disputed")
 LEVEL_ORDER = {"P0": 0, "P1": 1, "P2": 2}
+OVERLAP = 3  # lines either side of a declined prior's line within which an unlinked finding may be a re-raise
+EXCERPT = 300
+
+
+def level_of(f: Finding) -> str:
+    if f.severity == "blocking":
+        return "P0" if f.axis == "security" else "P1"
+    return "P2"
 
 
 @dataclass
@@ -27,6 +38,10 @@ class FindingState:
     agreed_by: str = ""
     found_by_both: bool = False
     merged_into: str = ""
+    # a declined prior this P1 sits near with `repeats` null: the judge is asked whether it is that same defect
+    near_declined: str = ""
+    # the other priors the findings merged into this one repeat: the same defect, so they settle with it
+    repeats_also: list[str] = field(default_factory=list)
 
     @property
     def judge(self) -> str:
@@ -34,13 +49,16 @@ class FindingState:
 
     @property
     def level(self) -> str:
-        if self.finding.severity == "blocking":
-            return "P0" if self.finding.axis == "security" else "P1"
-        return "P2"
+        return level_of(self.finding)
 
     @property
     def pre_existing(self) -> bool:
         return self.finding.origin == "pre-existing"
+
+    @property
+    def repeated(self) -> set[str]:
+        """Every prior this finding repeats: its own `repeats` and those of the findings merged into it."""
+        return {pid for pid in (self.finding.repeats, *self.repeats_also) if pid}
 
 
 @dataclass
@@ -61,6 +79,103 @@ class ReviewState:
         self.next_index = {"claude": 1, "codex": 1}
         self.dropped: list[dict] = []
         self.log: list[str] = []
+        self.priors: dict[str, Prior] = {}
+        self.shown: set[str] = set()  # the priors the round-1 brief listed: only these were settled by the reviewers
+        self.settled = False  # settle_priors ran: `shown` says which priors the brief listed
+        self.said: dict[str, dict[str, str]] = {}  # per prior, the status each reviewer returned in round 1
+        # pr-duet's earlier comments could not be read (a failed fetch or write check): an earlier blocker may be
+        # open though no prior says so
+        self.priors_unread = False
+
+    # ---- priors ----------------------------------------------------------
+    def set_priors(self, priors: list[Prior]) -> None:
+        self.priors = {p.id: p for p in priors}
+
+    def settle_priors(self, docs: dict[str, list[PriorStatus]], shown: Iterable[str] | None = None) -> None:
+        """Declined if either reviewer says so and a writer replied; fixed if both say so; else open.
+        `shown` names the priors the brief listed (briefs.shown_priors); None: all of them."""
+        self.shown = set(self.priors) if shown is None else set(shown) & set(self.priors)
+        self.settled = True
+        for p in self.priors.values():
+            self.said[p.id] = {side: s.status for side, statuses in docs.items() for s in statuses if s.id == p.id}
+            said = [s.status for statuses in docs.values() for s in statuses if s.id == p.id]
+            if "declined" in said and not p.replies:
+                self.log.append(f"prior {p.id}: declined without a writer reply, kept open")
+                p.status = "open"
+            elif "declined" in said:
+                p.status = "declined"
+            elif len(docs) > 0 and all(
+                any(s.id == p.id and s.status == "fixed" for s in statuses) for statuses in docs.values()
+            ):
+                p.status = "fixed"
+            else:
+                p.status = "open"
+            if p.replies:
+                p.reply_excerpt = " ".join(p.replies[-1].body.split())[:EXCERPT]
+
+    def carried(self) -> list[Prior]:
+        """Carried open blockers: confirmed P0 and P1 priors the brief showed, that settled open and that no
+        agreed finding repeats. Each still blocks, though no reviewer reported it again this run. A disputed repeat
+        replaces nothing: the reviewers did not settle it, so the earlier confirmed blocker stands. A withdrawn
+        repeat settles the prior when the other reviewer said `fixed`: the one that called it open conceded."""
+        posted = self.posted()
+        repeated = {pid for fs in posted if fs.status == "agreed" for pid in fs.repeated}
+        disputed = {pid for fs in posted if fs.status == "disputed" for pid in fs.repeated}
+        conceded = {
+            pid
+            for fs in self.findings.values()
+            if fs.status == "withdrawn"
+            for pid in fs.repeated
+            if self.said.get(pid, {}).get(fs.judge) == "fixed"
+        } - disputed
+        return [
+            p
+            for p in self.priors.values()
+            if p.id in self.shown
+            and p.status == "open"
+            and p.confirmed
+            and p.level in ("P0", "P1")
+            and p.id not in repeated
+            and p.id not in conceded
+        ]
+
+    def unchecked(self) -> list[Prior]:
+        """Confirmed P0 and P1 priors the brief left out for length: no reviewer checked them, so whether each is
+        still open is unknown. They are not carried, but the review says so and does not suggest approve."""
+        if not self.settled:
+            return []
+        return [p for p in self.priors.values() if p.id not in self.shown and p.confirmed and p.level in ("P0", "P1")]
+
+    def _declined(self, pid: str | None) -> Prior | None:
+        p = self.priors.get(pid) if pid else None
+        return p if p is not None and p.status == "declined" else None
+
+    def _drop(self, side: str, round_no: int, f: Finding, reason: str) -> None:
+        self.dropped.append({"side": side, "round": round_no, "id": f.id, "reason": reason})
+        self.log.append(f"round {round_no}: {side} {f.id} dropped, {reason}")
+
+    def _reraise_reason(self, f: Finding) -> str | None:
+        level = level_of(f)
+        p = self._declined(f.repeats)
+        if p is not None and (level != "P0" or p.reraise or p.reraised):
+            return "declined by author"
+        return None
+
+    def _near_declined(self, f: Finding) -> Prior | None:
+        """A declined prior an unlinked, non-P0 finding sits within OVERLAP lines of, in the same file, at no lower
+        a level: maybe a re-raise whose `repeats` the model forgot, maybe another defect on a neighbouring line.
+        Proximity alone cannot tell, so the finding goes to the judge with the prior named (`near_declined`)."""
+        level = level_of(f)
+        if f.repeats is not None or level == "P0":
+            return None
+        for d in self.priors.values():
+            if d.status != "declined" or not isinstance(d.line, int) or d.path != f.file:
+                continue
+            if LEVEL_ORDER[level] < LEVEL_ORDER.get(d.level, LEVEL_ORDER["P2"]):
+                continue  # more severe than the declined prior: another defect, not a re-raise missing its link
+            if f.line_start <= d.line + OVERLAP and f.line_end >= d.line - OVERLAP:
+                return d
+        return None
 
     # ---- adding findings -------------------------------------------------
     def add_findings(self, side: str, findings: list[Finding], round_no: int) -> list[FindingState]:
@@ -71,6 +186,13 @@ class ReviewState:
                 self.log.append(
                     f"round {round_no}: {side} {f.id} dropped, confidence {f.confidence} < {self.min_confidence}"
                 )
+                continue
+            if f.repeats is not None and f.repeats not in self.priors:
+                self.log.append(f"round {round_no}: {side} {f.id} repeats unknown prior {f.repeats}, cleared")
+                f.repeats = None
+            reason = self._reraise_reason(f)
+            if reason is not None:
+                self._drop(side, round_no, f, reason)
                 continue
             # Keep the id the model chose: it is the name the model's later duplicate_of verdicts use.
             # Only a collision with an existing finding renumbers, to the next free index.
@@ -86,6 +208,10 @@ class ReviewState:
             fs = FindingState(
                 finding=f, side=side, round_found=round_no, original_severity=f.severity, original_origin=f.origin
             )
+            near = self._near_declined(f)
+            if near is not None:
+                fs.near_declined = near.id
+                self.log.append(f"round {round_no}: {side} {new_id} is near declined {near.id}, the judge checks it")
             self.findings[new_id] = fs
             added.append(fs)
         return added
@@ -162,6 +288,14 @@ class ReviewState:
                     f"into it (reciprocal duplicates); recorded as confirm"
                 )
                 kind, found_by_both = "confirm", True
+            elif self._declined(fs.finding.repeats) is not None:
+                # Only a P0 may repeat a declined prior, and it is posted with a link to it. Merged away, the P0 and
+                # the link would be lost, or the link would hold back a survivor that never repeated the prior.
+                self.log.append(
+                    f"round {round_no}: {side} marked {v.id} duplicate_of {duplicate_of}, but it repeats declined "
+                    f"{fs.finding.repeats}; recorded as confirm"
+                )
+                kind, found_by_both = "confirm", True
             elif root != duplicate_of:
                 self.log.append(
                     f"round {round_no}: {v.id} duplicate_of {duplicate_of} retargeted to its survivor {root}"
@@ -186,6 +320,13 @@ class ReviewState:
             fs.status, fs.awaiting, fs.merged_into = "merged", "none", v.duplicate_of or ""
             survivor = self.findings[fs.merged_into]
             survivor.found_by_both = True
+            # the same defect: the links to the earlier findings it repeats must not go with the merged one
+            for pid in sorted(fs.repeated - survivor.repeated):
+                if survivor.finding.repeats is None:
+                    survivor.finding.repeats = pid
+                else:
+                    survivor.repeats_also.append(pid)
+                self.log.append(f"round {round_no}: {survivor.finding.id} repeats {pid}, from {v.id}")
             if survivor.status in ("withdrawn", "merged", "disputed"):
                 self.log.append(
                     f"round {round_no}: {v.id} merged into {survivor.finding.id}, which is {survivor.status}"
@@ -239,26 +380,42 @@ class ReviewState:
 
     # ---- results ---------------------------------------------------------
     def posted(self) -> list[FindingState]:
-        out = [fs for fs in self.findings.values() if fs.status in ("agreed", "disputed")]
+        out = [fs for fs in self.findings.values() if fs.status in ("agreed", "disputed") and not self._held_back(fs)]
         return sorted(
             out, key=lambda fs: (LEVEL_ORDER[fs.level], fs.finding.file, fs.finding.line_start, fs.finding.id)
         )
 
+    def _held_back(self, fs: FindingState) -> bool:
+        """A repeat of a declined prior is posted only as an agreed P0: a downgrade or a dispute leaves it out."""
+        return self._declined(fs.finding.repeats) is not None and not (fs.status == "agreed" and fs.level == "P0")
+
     def counts(self) -> dict[str, int]:
         c = {s: 0 for s in ("agreed", "disputed", "merged", "withdrawn", "open", "pending")}
         for fs in self.findings.values():
+            if fs.status in ("agreed", "disputed") and self._held_back(fs):
+                continue  # counted only what posted() lists
             c[fs.status] += 1
         c["found_claude"] = sum(1 for fs in self.findings.values() if fs.side == "claude")
         c["found_codex"] = sum(1 for fs in self.findings.values() if fs.side == "codex")
         c["found_by_both"] = sum(1 for fs in self.findings.values() if fs.found_by_both)
         return c
 
+    def prior_records(self) -> list[dict]:
+        carried = {p.id for p in self.carried()}
+        return [prior_record(p, p.id in carried) for p in self.priors.values()]
+
     def to_dict(self) -> dict:
         return {
             "round": self.round,
             "max_rounds": self.max_rounds,
             "min_confidence": self.min_confidence,
-            "findings": {fid: asdict(fs) for fid, fs in self.findings.items()},
+            # held_back: a finding posted() leaves out although it settled agreed or disputed (a consumer of
+            # run.json mirrors posted() by it)
+            "findings": {
+                fid: {**asdict(fs), "held_back": fs.status in ("agreed", "disputed") and self._held_back(fs)}
+                for fid, fs in self.findings.items()
+            },
             "dropped": list(self.dropped),
+            "priors": self.prior_records(),
             "log": list(self.log),
         }

@@ -11,11 +11,12 @@ FAKES = Path(__file__).parent / "fakes"
 
 def findings_doc(items):
     return {
-        "schema": "pr-duet.findings.v1",
+        "schema": "pr-duet.findings.v2",
         "head": "h",
         "verdict": "needs-attention" if items else "approve",
         "summary": "s",
         "findings": items,
+        "priors": [],
     }
 
 
@@ -32,11 +33,12 @@ def finding(fid):
         "recommendation": "rec",
         "confidence": 0.9,
         "origin": "introduced",
+        "repeats": None,
     }
 
 
 def cross(verdicts=()):
-    return {"schema": "pr-duet.cross.v1", "head": "h", "verdicts": list(verdicts), "responses": [], "new_findings": []}
+    return {"schema": "pr-duet.cross.v2", "head": "h", "verdicts": list(verdicts), "responses": [], "new_findings": []}
 
 
 def confirm(fid):
@@ -129,6 +131,26 @@ def test_directions_reach_both_reviewers(world):
     assert "<directions>" not in (world["fake"] / "codex.brief2.md").read_text()  # round 1 carries them for the session
     run_json = json.loads((world["cache"] / "github.com" / "o__r" / "7" / world["head"][:12] / "run.json").read_text())
     assert run_json["directions"] == "Focus on the retry loop in app.py."
+
+
+def test_cli_review_since_flag(world, capsys):
+    base = json.loads(world["gh"].read_text())["pr"]["baseRefOid"]
+    assert main(base_args(world, "--dry-run", "--since", base)) == 0
+    run_json = json.loads((world["cache"] / "github.com" / "o__r" / "7" / world["head"][:12] / "run.json").read_text())
+    assert run_json["scope"] == {"mode": "delta", "since": base}
+    for side in ("claude", "codex"):
+        brief = (world["fake"] / f"{side}.brief1.md").read_text()
+        assert "## Changed since the last review" in brief and ".pr-duet/delta.patch" in brief
+    assert "<!-- pr-duet:C1 status=agreed" in capsys.readouterr().out
+
+
+def test_cli_review_with_a_bad_since_is_a_full_review_without_the_focus_section(world, capsys):
+    assert main(base_args(world, "--dry-run", "--since", "not-a-sha")) == 0
+    run_json = json.loads((world["cache"] / "github.com" / "o__r" / "7" / world["head"][:12] / "run.json").read_text())
+    assert run_json["scope"] == {"mode": "full", "since": None}
+    assert "Changed since the last review" not in (world["fake"] / "claude.brief1.md").read_text()
+    assert "--since ignored, no focus section: since is not a full 40-character hex sha" in capsys.readouterr().err
+    assert run_json["state"]["findings"]  # the review itself ran as usual
 
 
 def test_post_then_exit_3_then_force(world):
@@ -457,3 +479,29 @@ def test_interrupt_through_the_cli_is_a_failure_exit(world, capsys, monkeypatch)
     assert main(base_args(world)) == 1
     assert main(["post", "https://github.com/o/r/pull/7", "--out-dir", str(world["cache"])]) == 1
     assert capsys.readouterr().err.count("interrupted") == 2
+
+
+def test_post_followups_flag_and_its_exclusion(world, capsys):
+    assert main(base_args(world, "--dry-run")) == 0
+    capsys.readouterr()
+    url = "https://github.com/o/r/pull/7"
+    assert main(["post", url, "--out-dir", str(world["cache"]), "--followups", "--blocking-only"]) == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+    assert main(["post", url, "--out-dir", str(world["cache"]), "--followups", "--force"]) == 0
+    posted = [json.loads(line) for line in (world["fake"] / "posted.jsonl").read_text().splitlines()]
+    assert len(posted) == 1 and posted[0]["body"].splitlines()[1].startswith("No follow-ups at")
+    run_dir = next((world["cache"] / "github.com" / "o__r" / "7").iterdir())
+    assert json.loads((run_dir / "dry-run.json").read_text())["post"]["followups"] is True
+
+
+def test_post_blocking_only_flag(world, capsys):
+    assert main(base_args(world, "--dry-run")) == 0
+    capsys.readouterr()
+    url = "https://github.com/o/r/pull/7"
+    assert main(["post", url, "--out-dir", str(world["cache"]), "--blocking-only"]) == 0
+    posted = [json.loads(line) for line in (world["fake"] / "posted.jsonl").read_text().splitlines()]
+    assert len(posted) == 1 and posted[0]["event"] == "COMMENT"
+    run_dir = next((world["cache"] / "github.com" / "o__r" / "7").iterdir())
+    assert json.loads((run_dir / "dry-run.json").read_text())["post"]["blocking_only"] is True
+    for side in ("claude", "codex"):
+        (world["fake"] / f"{side}.calls").unlink(missing_ok=True)

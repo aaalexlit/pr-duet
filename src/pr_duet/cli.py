@@ -62,6 +62,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="facts: findings only; full: also who found and judged each (default: style_own/style_others)",
     )
     r.add_argument("--directions", help="what the reviewers should pay attention to, as text added to their brief")
+    r.add_argument(
+        "--since",
+        metavar="SHA",
+        help="an earlier head: point the reviewers at what changed since it first; the whole PR stays in scope",
+    )
     r.add_argument("--max-rounds", type=int, dest="max_rounds")
     r.add_argument("--min-confidence", type=float, dest="min_confidence")
     r.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
@@ -76,6 +81,18 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("target", help="PR URL, or a number resolved against the current directory's origin")
     po.add_argument("--event", choices=sorted(EVENTS), help="review event on someone else's PR (own PRs: comment)")
     po.add_argument("--style", choices=list(STYLES), help="post this style instead of the one the dry run printed")
+    variant = po.add_mutually_exclusive_group()
+    variant.add_argument(
+        "--blocking-only",
+        action="store_true",
+        dest="blocking_only",
+        help="post only what blocks (agreed, introduced P0 and P1), with a line saying the rest was left out",
+    )
+    variant.add_argument(
+        "--followups",
+        action="store_true",
+        help="post only what --blocking-only left out (non-blocking suggestions), after a blocking-only post",
+    )
     po.add_argument(
         "--force",
         action="store_true",
@@ -144,13 +161,20 @@ def main(argv: list[str] | None = None, out: TextIO | None = None, err: TextIO |
             event=args.event,
             style=args.style,
             directions=args.directions,
+            since=args.since,
             repo_dir=args.repo_dir,
             out_dir=args.out_dir,
         )
         return _interrupted_is_a_failure(lambda: review(opts, cfg, out=out, err=err), err)
     if args.command == "post":
         popts = PostOptions(
-            target=args.target, event=args.event, style=args.style, force=args.force, out_dir=args.out_dir
+            target=args.target,
+            event=args.event,
+            style=args.style,
+            force=args.force,
+            blocking_only=args.blocking_only,
+            followups=args.followups,
+            out_dir=args.out_dir,
         )
         return _interrupted_is_a_failure(lambda: post(popts, cfg, out=out, err=err), err)
     if args.command == "check":

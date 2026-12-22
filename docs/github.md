@@ -73,7 +73,7 @@ It drops empty bodies, such as an approval with no text. It also drops a review 
 
 ### pr-duet's own comments
 
-A body that opens with `<!-- pr-duet head=` or `<!-- pr-duet:` is pr-duet's own (`run._marked`) and is left out. A facts-style inline comment has no marker, so it is known by its `pull_request_review_id` naming a marked review. A person who quotes the marker further into a comment is not left out. Leaving pr-duet's own comments out lets a rerun raise a finding nobody fixed.
+A body that opens with `<!-- pr-duet head=` or `<!-- pr-duet:` is pr-duet's own (`run._marked`); its review bodies are left out. A marker is text anyone can type, so a marked comment or review counts as pr-duet's only when its author passes the write check below (it need not be the run's own account); otherwise it is dropped, neither kept nor a prior. A facts-style inline comment has no marker, so it is known by its `pull_request_review_id` naming a marked review. A person who quotes the marker further into a comment is not treated as pr-duet. pr-duet's own inline comments are not shown as "already raised", which would let a finding nobody fixed go unraised: they become priors, and the replies by writers in their threads go with them (see [review-protocol.md](review-protocol.md#earlier-pr-duet-findings)).
 
 ### Write-access filter
 
@@ -97,7 +97,9 @@ REST does not say whether an inline comment's thread is resolved. `forge.thread_
 
 When any comment is left out, withheld or cut, the brief tells the reviewers that no defect counts as still open. Each one is checked against the code at head, because a missing comment may be the one saying the defect was fixed. When no comment is kept at all, the section is omitted. How reviewers use the section is in [review-protocol.md](review-protocol.md).
 
-`run.json` records `pr_comments`: `fetched`, `kept`, `no_write_access`, `unchecked`, `write_check` (`permission` or `author_association`) and `threads` (`read`, `error`, or `none` when there was no inline comment).
+`run.json` records `pr_comments`: `fetched`, `kept`, `no_write_access`, `unchecked`, `write_check` (`permission` or `author_association`), `threads` (`read`, `error`, or `none` when there was no inline comment) and `priors_unread`.
+
+`priors_unread` is true when the comments could not be fetched at all, or when a comment marked as pr-duet's has an author whose write check failed: either way an earlier pr-duet finding may be missing from the priors, so an open blocker would not be carried. The run then sets `ReviewState.priors_unread`, the review says `Not checked: pr-duet's earlier findings on this PR could not be read, ...` ([rendering.md](rendering.md)), and `run.suggest_event` does not suggest `approve`.
 
 ## Review event and the gate
 
@@ -111,8 +113,9 @@ The gate prints the rendered review, then `Suggested event from the findings: <e
 
 The default is `--event` when given, else `run.suggest_event`. It looks only at introduced findings; pre-existing ones never count against the PR:
 
+- Any carried open blocker (a confirmed P0 or P1 from an earlier review that settled `open` and no agreed finding repeats; [review-protocol.md](review-protocol.md#carried-open-blockers)) suggests `request-changes`.
 - Any agreed blocking finding suggests `request-changes`.
-- No agreed and no disputed finding suggests `approve`.
+- No agreed and no disputed finding suggests `approve`, unless a confirmed P0 or P1 prior was left out of the brief for length and so not checked (`ReviewState.unchecked()`), or pr-duet's earlier comments could not be read (`ReviewState.priors_unread`): then `comment`.
 - Anything else suggests `comment`.
 
 ## The idempotency marker
@@ -130,16 +133,16 @@ The second check runs under a post lock shared by every run of the user on that 
 
 ## Dry run, then `pr-duet post`
 
-`pr-duet review --dry-run` runs the full review, renders both styles, scans them, and prints the selected one. It never prompts and never posts. It writes `dry-run.json` in the run directory (`<root>/<host>/<owner>__<repo>/<N>/<head12>/`), holding `review` (the printed style, with its name) and `styles` (both). A later run of the same head does not touch that file, so `post` always publishes what the user read.
+`pr-duet review --dry-run` runs the full review, renders both styles, scans them, and prints the selected one. It never prompts and never posts. It writes `dry-run.json` in the run directory (`<root>/<host>/<owner>__<repo>/<N>/<head12>/`), holding `review` (the printed style, with its name), `styles` (both) and `blocking_only` (the same two, each rendered again with only the agreed, introduced P0 and P1 findings; every inline comment in it is byte-identical to its counterpart in `styles`, so a consumer can compare them by `(path, line, body)`) and `followups` (the same two, each rendered with only what `blocking_only` leaves out: the same inline comments as in `styles`, under the marker and ``Follow-ups: non-blocking suggestions from the review at `<sha7>`.``, plus the body-only sections for those findings; ``No follow-ups at `<sha7>`.`` when nothing was left out). A review with nothing to say, or with every finding left out, is a short note under the head marker instead of the table: "pr-duet found no issues at `<sha>`", or "No blocking findings at `<sha>`. N non-blocking suggestions were not posted." (with N = 1: "1 non-blocking suggestion was not posted.") A later run of the same head does not touch that file, so `post` always publishes what the user read.
 
 `pr-duet post <target>` (`run._post`) publishes that saved review:
 
 1. It parses the target, trusts the host, pins the account and reads the PR's current head.
 2. Own PR: the event is `COMMENT`. Someone else's PR: `--event` is required, since `post` has no gate.
 3. It loads `dry-run.json` for the current head. If the head moved since the dry run, there is no such file, and `post` stops and asks for a new dry run.
-4. `--style` picks the other saved style instead of the printed one.
+4. `--style` picks the other saved style instead of the printed one. `--blocking-only` posts the `blocking_only` variant of the chosen style; a dry run saved by an older pr-duet has none, so `post` stops with "saved no blocking-only review; run the review again". It combines with `--style` and `--force`. `--followups` posts the `followups` variant instead, the rest after a blocking-only post: run it with `--event comment` and `--force` (the head already has the blocking-only review), so it never posts a blocker thread twice or a second request for changes. It combines with `--style` and `--force`, stops the same way when the dry run saved none ("saved no follow-ups review"), and with `--blocking-only` is a usage error. `post --event comment` on a clean dry run posts the clean note. A second `post` of a head that already has a pr-duet review needs `--force`.
 5. It takes the run lock, scans the saved text for secrets again, then calls `run._publish`: marker check, head check, post.
-6. It records the post in `dry-run.json` and rewrites `review.md` with what was posted.
+6. It records the post (event, style, `blocking_only`, `followups`, url, comments) in `dry-run.json` and rewrites `review.md` with what was posted.
 
 ## Diff line anchoring
 
@@ -149,7 +152,7 @@ GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_sid
 
 - Every line of the range is on the new side: the comment goes on `line_end`, with `start_line` set for a multi-line range.
 - The file is in the diff but the range is not: the comment goes on the added line nearest to `line_start` (or the nearest context line when the file has no added lines). It carries a note that the finding was reported outside the diff.
-- The file has no new-side lines in the diff: `None`. The finding goes into the body under `### Findings outside the diff`.
+- The file has no new-side lines in the diff: `None`. The finding goes into the body under `### Findings outside the diff`. It is not a prior on the next run ([review-protocol.md](review-protocol.md#known-limits)).
 
 `render.render_review` anchors introduced findings only. Pre-existing findings never get an inline comment. Every comment is on side `RIGHT`.
 
@@ -170,7 +173,7 @@ GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_sid
 
 `start_line` and `start_side` appear only for a multi-line comment. The run prints the review's `html_url` and records `event`, `style`, `url` and the comment count under `post` in `run.json`.
 
-If GitHub rejects the inline comments with HTTP 422, `run._post_with_fallback` posts once more with the comments folded into the body (`render.fold_comments`) and no inline comments, rather than lose the run. Only a 422 does this. The status comes from what `gh` printed (`GhError.status`), never from the error message, which holds the command line: `pulls/1422/reviews` contains `422`.
+If GitHub rejects the inline comments with HTTP 422, `run._post_with_fallback` posts once more with the comments folded into the body (`render.fold_comments`) and no inline comments, rather than lose the run. A folded comment is not a prior on the next run ([review-protocol.md](review-protocol.md#known-limits)). Only a 422 does this. The status comes from what `gh` printed (`GhError.status`), never from the error message, which holds the command line: `pulls/1422/reviews` contains `422`.
 
 Before anything is printed or posted, the rendered review is scanned for secrets. See [rendering.md](rendering.md) and [guards.md](guards.md).
 
