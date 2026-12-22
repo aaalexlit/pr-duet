@@ -432,13 +432,14 @@ def test_unrelated_disputed_finding_still_posted():
     assert [fs.finding.id for fs in st.posted()] == ["X1"]
 
 
-def test_overlap_backstop_drops_unlinked_p2():
+def test_overlap_backstop_sends_an_unlinked_p2_to_the_judge():
+    # proximity alone does not make it a re-raise: an unrelated P2 on a neighbouring line must not be dropped
     st = declined_state(line=50)
     added = st.add_findings(
         "codex", [finding("X1", file="f.py", line_start=52, line_end=60, severity="non-blocking")], 1
     )
-    assert added == [] and st.dropped[0]["reason"] == "overlaps declined G1"
-    assert any("overlaps declined G1" in line for line in st.log)
+    assert [fs.finding.id for fs in added] == ["X1"] and st.dropped == []
+    assert added[0].near_declined == "G1" and any("near declined G1" in line for line in st.log)
 
 
 def test_overlap_backstop_spares_a_finding_more_severe_than_the_declined_prior():
@@ -460,8 +461,8 @@ def test_overlap_backstop_window_is_three_lines():
     st = declined_state(line=50)
     near = finding("X1", file="f.py", line_start=40, line_end=47, severity="non-blocking")
     far = finding("X2", file="f.py", line_start=40, line_end=46, severity="non-blocking")
-    assert [fs.finding.id for fs in st.add_findings("codex", [near], 1)] == []
-    assert [fs.finding.id for fs in st.add_findings("codex", [far], 1)] == ["X2"]
+    assert [fs.near_declined for fs in st.add_findings("codex", [near], 1)] == ["G1"]
+    assert [fs.near_declined for fs in st.add_findings("codex", [far], 1)] == [""]
 
 
 def test_overlap_backstop_spares_p0():

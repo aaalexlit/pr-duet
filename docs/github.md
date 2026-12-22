@@ -152,7 +152,7 @@ GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_sid
 
 - Every line of the range is on the new side: the comment goes on `line_end`, with `start_line` set for a multi-line range.
 - The file is in the diff but the range is not: the comment goes on the added line nearest to `line_start` (or the nearest context line when the file has no added lines). It carries a note that the finding was reported outside the diff.
-- The file has no new-side lines in the diff: `None`. The finding goes into the body under `### Findings outside the diff`.
+- The file has no new-side lines in the diff: `None`. The finding goes into the body under `### Findings outside the diff`, where a hidden line makes it a prior on the next run ([review-protocol.md](review-protocol.md#earlier-pr-duet-findings)).
 
 `render.render_review` anchors introduced findings only. Pre-existing findings never get an inline comment. Every comment is on side `RIGHT`.
 

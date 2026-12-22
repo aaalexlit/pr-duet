@@ -154,15 +154,12 @@ class ReviewState:
         p = self._declined(f.repeats)
         if p is not None and (level != "P0" or p.reraise or p.reraised):
             return "declined by author"
-        d = self._near_declined(f)
-        if d is not None and level == "P2":
-            return f"overlaps declined {d.id}"
         return None
 
     def _near_declined(self, f: Finding) -> Prior | None:
         """A declined prior an unlinked, non-P0 finding sits within OVERLAP lines of, in the same file, at no lower
-        a level: maybe a re-raise whose `repeats` the model forgot. A P2 there is dropped; a P1 may be another
-        defect on a neighbouring line, so it goes to the judge with the prior named (`near_declined`)."""
+        a level: maybe a re-raise whose `repeats` the model forgot, maybe another defect on a neighbouring line.
+        Proximity alone cannot tell, so the finding goes to the judge with the prior named (`near_declined`)."""
         level = level_of(f)
         if f.repeats is not None or level == "P0":
             return None

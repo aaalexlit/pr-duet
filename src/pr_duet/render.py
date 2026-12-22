@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from pr_duet.diff import DiffMap, anchor
 from pr_duet.forge import marker
-from pr_duet.priors import FOLD_HEADING, FOLDED, RERAISE, Prior
+from pr_duet.priors import FOLD_HEADING, FOLDED, OUTSIDE_HEADING, RERAISE, Prior
 from pr_duet.state import LEVEL_ORDER, FindingState, ReviewState
 
 ALERT = {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
@@ -52,6 +52,20 @@ def _one_line(text: str) -> str:
 
 def _safe(text: str) -> str:
     return text.replace("<!--", "<!- -").replace("-->", "- ->")
+
+
+def _path(path: str) -> str:
+    """A file path for the body: a PR's file name (or a model's `file`) may hold a newline or a marker, which would
+    let it add a line pr-duet reads back (priors.SETTLED, priors.FOLDED). Unprintable characters are written as
+    escapes and the path is made safe like model text."""
+    return _safe("".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in path))
+
+
+def _folded_line(path: str, line: int) -> str:
+    """The hidden line before a comment in the body that the next run takes as a prior (priors.build): its path
+    and line as JSON, with `<` and `>` escaped so a path cannot end the HTML comment."""
+    where = json.dumps({"path": path, "line": line}).replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"{FOLDED}{where} -->"
 
 
 def _reraise_line(url: str) -> str:
@@ -244,9 +258,11 @@ def _body_sections(
                 lines.append(f"- {tag} {claim} \u2014 earlier: {url}")
         lines += [f"- {p.level} {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}" for p in carried]
     if in_body:
-        lines += ["", "### Findings outside the diff", ""]
+        lines += ["", OUTSIDE_HEADING, ""]
         for fs in in_body:
             note = "no changed line in this file to anchor to"
+            # the hidden line makes it a prior on the next run, as a folded comment is: it has no thread either
+            lines += [_folded_line(fs.finding.file, fs.finding.line_start)]
             lines += [render_comment(fs, note, style, _reraise_url(state, fs)), ""]
     if pre_existing:
         lines += ["", "### Pre-existing issues", "", PRE_EXISTING_NOTE, ""]
@@ -261,7 +277,8 @@ def settled_lines(state: ReviewState) -> list[str]:
     gets no inline comment of its own (it is listed as still open, held back as a follow-up, or pre-existing), so
     without them the next run would read the prior's level and confirmation from its first comment alone: a P1
     first posted unconfirmed and confirmed by a later review would stop blocking, and one the reviewers agreed down
-    to P2 or pre-existing would block again. A disputed repeat of a confirmed blocker leaves the blocker standing.
+    to P2 or pre-existing would block again. A disputed repeat of a confirmed blocker leaves the blocker standing, at
+    its own level: a disputed P0 repeat of a P1 blocker is shown as P0 here but stays a confirmed P1.
     priors.build reads them back (priors.SETTLED)."""
     blockers = {p.id: p for p in state.carried()}
     settled: dict[str, tuple[str, bool]] = {}
@@ -270,8 +287,8 @@ def settled_lines(state: ReviewState) -> list[str]:
         if p is None or p.status != "open":
             continue
         blocker = blockers.get(p.id)
-        if blocker is not None:
-            level, confirmed = _shown_level(fs, blocker), True
+        if blocker is not None:  # the blocker's own level: a disputed escalation of it was not agreed
+            level, confirmed = blocker.level, True
         else:  # a pre-existing defect does not count against the PR: no longer a confirmed blocker of it
             level, confirmed = fs.level, fs.status == "agreed" and not fs.pre_existing
         rank = (confirmed, -LEVEL_ORDER[level])
@@ -370,7 +387,7 @@ def render_review(
             "",
         ]
     lines += [
-        f"- {fs.level}{', pre-existing' if fs.pre_existing else ''} `{fs.finding.file}:{fs.finding.line_start}` "
+        f"- {fs.level}{', pre-existing' if fs.pre_existing else ''} `{_path(fs.finding.file)}:{fs.finding.line_start}` "
         f"{_safe(_one_line(fs.finding.claim))}"
         for fs in introduced + pre_existing
         if fs.finding.id not in open_ids
@@ -388,9 +405,8 @@ def render_review(
 def fold_comments(comments: list[dict]) -> str:
     """The inline comments as a body section, for a review GitHub would not anchor (422 on a comment line). A hidden
     line before each gives its path and line, so the next run takes it as a prior like an inline comment
-    (priors.build); `<` and `>` are escaped so a path cannot end the HTML comment."""
+    (priors.build). The visible path is escaped (`_path`) so a file name cannot add a line."""
     lines = ["", FOLD_HEADING, ""]
     for c in comments:
-        where = json.dumps({"path": c["path"], "line": c["line"]}).replace("<", "\\u003c").replace(">", "\\u003e")
-        lines += [f"{FOLDED}{where} -->", f"`{c['path']}:{c['line']}`", "", c["body"], ""]
+        lines += [_folded_line(c["path"], c["line"]), f"`{_path(c['path'])}:{c['line']}`", "", c["body"], ""]
     return "\n".join(lines)

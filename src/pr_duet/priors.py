@@ -1,8 +1,8 @@
 """pr-duet's own earlier inline comments ("priors") and the thread replies under them.
 
 A rerun on a new head must not post again what the author already answered. Each inline comment of a pr-duet
-review becomes a prior with the id `G<comment id>` (one GitHub would not anchor, folded into the review body, gets
-`G<review id>-<n>`); the replies by people with write access travel with it, so the reviewers can tell a fixed
+review becomes a prior with the id `G<comment id>` (a finding in the review body, outside the diff or folded there
+after GitHub would not anchor it, gets `G<review id>-<n>`); the replies by people with write access travel with it, so the reviewers can tell a fixed
 finding from a declined one. How the reviewers and the orchestrator settle a prior is in
 `docs/review-protocol.md`, section "Earlier pr-duet findings"."""
 
@@ -17,12 +17,15 @@ from .forge import PRComment
 
 RERAISE = "Raised again after the author declined it"
 # A hidden line at the end of a review body: how that review settled an open prior a finding repeated, which the
-# prior's own comment no longer says (render.settled_lines). The newest one wins over the comment's head.
+# prior's own comment no longer says (render.settled_lines). The newest one wins over the comment's head. Only the
+# trailer pr-duet writes counts: the run of them at the body's end, or before a folded section (_trailer).
 SETTLED = re.compile(r"^<!-- pr-duet:settled (G\d+(?:-\d+)?) level=(P[0-2]) confirmed=(yes|no) -->$")
-# A hidden line before each inline comment folded into a review body after GitHub refused its anchor
-# (render.fold_comments): the comment's path and line, as JSON. The comment runs to the next one or the body's end.
+# A hidden line before each finding in a review body that is a prior: one outside the diff (render._body_sections)
+# and each inline comment folded in after GitHub refused its anchor (render.fold_comments): the path and line, as
+# JSON. The comment runs to the next one or the body's end.
 FOLDED = "<!-- pr-duet:folded "
 FOLD_HEADING = "### Comments GitHub could not anchor to the diff"
+OUTSIDE_HEADING = "### Findings outside the diff"
 # `**P2.** claim` (facts), `**P1, unconfirmed.** claim`, `**P2, pre-existing.** claim` and, in the full style,
 # `**P1, agreed by both reviewers** (found by ...). claim` / `**P1, disputed.** X holds it, Y refuted it. claim`
 _HEAD = re.compile(r"\*\*(P[0-2])(?:,\s*([^*]*?))?\.?\*\*[ \t]*(.*)")
@@ -98,19 +101,47 @@ def _folded(body: str) -> list[tuple[dict, str]]:
             where = json.loads(meta)
         except ValueError:
             continue
+        if text.startswith("`"):  # fold_comments' visible `path:line`, one line: the head is read from the comment
+            text = text.partition("\n")[2]
         if isinstance(where, dict) and isinstance(where.get("path"), str) and isinstance(where.get("line"), int):
             out.append((where, text))
     return out
 
 
 def unread_folds(body: str) -> bool:
-    """Whether a review body holds a P0 or P1 folded in by an older pr-duet, without the lines that make each a
-    prior (FOLDED): that blocker cannot be checked, so nobody can say it is fixed."""
+    """Whether a review body holds a P0 or P1 folded in, or outside the diff, written by an older pr-duet without
+    the lines that make each a prior (FOLDED): that blocker cannot be checked, so nobody can say it is fixed. The
+    outside-the-diff section runs to the next heading; the folded one is last."""
     lines = body.splitlines()
-    if FOLD_HEADING not in lines or FOLDED in body:
+    if FOLDED in body:
         return False
-    section = lines[lines.index(FOLD_HEADING) :]
-    return any((m := _HEAD.search(line)) and m.group(1) in ("P0", "P1") for line in section)
+    for heading in (FOLD_HEADING, OUTSIDE_HEADING):
+        if heading not in lines:
+            continue
+        section = []
+        for line in lines[lines.index(heading) + 1 :]:
+            if heading == OUTSIDE_HEADING and line.startswith("### "):
+                break
+            section.append(line)
+        if any((m := _HEAD.search(line)) and m.group(1) in ("P0", "P1") for line in section):
+            return True
+    return False
+
+
+def _trailer(body: str) -> list[str]:
+    """The hidden lines render puts at the end of a review body (SETTLED), before a folded section appended after
+    a 422: the run of lines at the end that match, blank lines skipped. One elsewhere in the body marks nothing."""
+    lines = body.splitlines()
+    if FOLD_HEADING in lines:
+        lines = lines[: len(lines) - lines[::-1].index(FOLD_HEADING) - 1]
+    out: list[str] = []
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        if not SETTLED.match(line):
+            break
+        out.append(line)
+    return out[::-1]
 
 
 def build(
@@ -120,7 +151,7 @@ def build(
     own_bodies: Sequence[PRComment | str] = (),
 ) -> list[Prior]:
     """A prior per own inline comment, in the order given, with the replies of its thread by `created_at`, then one
-    per comment folded into a review body (`G<review id>-<n>`), which has no thread. `own_bodies`: pr-duet's own
+    per finding in a review body behind a FOLDED line (`G<review id>-<n>`), which has no thread. `own_bodies`: pr-duet's own
     earlier reviews, oldest first, for the re-raises posted there, the folded comments, and how each review
     settled the priors its findings repeated (SETTLED). A bare body string gives no folded priors: they need the
     review's id."""
@@ -174,7 +205,7 @@ def build(
             )
     settled: dict[str, tuple[str, bool]] = {}
     for body in bodies:  # oldest first: the newest review's line wins
-        for line in body.splitlines():
+        for line in _trailer(body):
             m = SETTLED.match(line)
             if m:
                 settled[m.group(1)] = (m.group(2), m.group(3) == "yes")
