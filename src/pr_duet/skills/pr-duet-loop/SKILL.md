@@ -65,10 +65,11 @@ Keep one directions text for the whole run:
 > Run this command and nothing else. Do not fix, edit or post anything.
 > `<pin> pr-duet review <url> --dry-run --max-rounds <rounds> [--directions '<directions>'] > RUN/cycle-N/review.md 2> RUN/cycle-N/stderr.txt; echo $? > RUN/cycle-N/exit`
 > It takes many minutes, longer than a foreground call allows. Start it with `run_in_background` and `timeout: 7200000`, the longest a background command may run. The default background timeout stops it after 10 minutes, which a multi-round review often exceeds. Wait with Monitor (load it with ToolSearch if it is deferred), using an until-loop on `RUN/cycle-N/exit` existing. Start a new wait if Monitor times out, but only while the background command is still running. If it has ended and `RUN/cycle-N/exit` does not exist, stop waiting and reply that the exit code is missing.
-> Reply with only: the exit code, and the P0, P1, P2 and unconfirmed-or-disputed counts from the `| Level | Count |` table in `review.md`. A clean review has no table: if `review.md` has none and its second line starts with `pr-duet found no issues`, reply with every count as 0. If the exit code is not 0, add the last 20 lines of `stderr.txt`.
+> Reply with only: the exit code, and the P0, P1, P2 and unconfirmed-or-disputed counts from the `| Level | Count |` table in `review.md`. A clean review has no table: if `review.md` has none and its second line starts with `pr-duet found no issues`, reply with every count as 0. Also reply with every line of `review.md` that starts with `Not checked:`, or "none". If the exit code is not 0, add the last 20 lines of `stderr.txt`.
 
 Then decide:
 - Exit code not 0, or missing: stop the loop and report the reason. Exit 3 means this head already has a pr-duet review. Exit 1 with "is closed" or "is merged" in `stderr.txt` means the PR is no longer open. In either case, rerun with `--force` only if the user asks.
+- Any `Not checked:` line: pr-duet could not check some earlier blockers, so the review is incomplete whatever the counts say. Stop the loop, show the user those lines and ask whether to go to **Finish**.
 - P0 + P1 + P2 = 0: the PR is clean. Go to **Finish**. Disputed findings are counted inside P0 to P2.
 - N = `cycles`: go to **Finish** without fixing.
 - P0 + P1 = 0, `triage` is not 0, and each of the last `triage` reviews, this one included, had P0 + P1 = 0: go to **Triage**. A review with any P0 or P1 breaks the run of P2-only reviews.

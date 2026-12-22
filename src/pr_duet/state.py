@@ -11,7 +11,7 @@ from pr_duet.protocol import ORIGINS, OTHER, PREFIX, SEVERITIES, CrossDoc, Findi
 
 TERMINAL = ("agreed", "merged", "withdrawn", "disputed")
 LEVEL_ORDER = {"P0": 0, "P1": 1, "P2": 2}
-OVERLAP = 3  # lines either side of a declined prior's line within which an unlinked finding counts as a re-raise
+OVERLAP = 3  # lines either side of a declined prior's line within which an unlinked finding may be a re-raise
 EXCERPT = 300
 
 
@@ -38,6 +38,8 @@ class FindingState:
     agreed_by: str = ""
     found_by_both: bool = False
     merged_into: str = ""
+    # a declined prior this P1 sits near with `repeats` null: the judge is asked whether it is that same defect
+    near_declined: str = ""
 
     @property
     def judge(self) -> str:
@@ -73,6 +75,10 @@ class ReviewState:
         self.priors: dict[str, Prior] = {}
         self.shown: set[str] = set()  # the priors the round-1 brief listed: only these were settled by the reviewers
         self.settled = False  # settle_priors ran: `shown` says which priors the brief listed
+        self.said: dict[str, dict[str, str]] = {}  # per prior, the status each reviewer returned in round 1
+        # pr-duet's earlier comments could not be read (a failed fetch or write check): an earlier blocker may be
+        # open though no prior says so
+        self.priors_unread = False
         # new-side lines a delta review (`--since`) puts in scope, per file; None: a full review, all in scope
         self.delta: dict[str, set[int]] | None = None
 
@@ -86,6 +92,7 @@ class ReviewState:
         self.shown = set(self.priors) if shown is None else set(shown) & set(self.priors)
         self.settled = True
         for p in self.priors.values():
+            self.said[p.id] = {side: s.status for side, statuses in docs.items() for s in statuses if s.id == p.id}
             said = [s.status for statuses in docs.values() for s in statuses if s.id == p.id]
             if "declined" in said and not p.replies:
                 self.log.append(f"prior {p.id}: declined without a writer reply, kept open")
@@ -104,8 +111,18 @@ class ReviewState:
     def carried(self) -> list[Prior]:
         """Carried open blockers: confirmed P0 and P1 priors the brief showed, that settled open and that no
         agreed finding repeats. Each still blocks, though no reviewer reported it again this run. A disputed repeat
-        replaces nothing: the reviewers did not settle it, so the earlier confirmed blocker stands."""
-        repeated = {fs.finding.repeats for fs in self.posted() if fs.finding.repeats and fs.status == "agreed"}
+        replaces nothing: the reviewers did not settle it, so the earlier confirmed blocker stands. A withdrawn
+        repeat settles the prior when the other reviewer said `fixed`: the one that called it open conceded."""
+        posted = self.posted()
+        repeated = {fs.finding.repeats for fs in posted if fs.finding.repeats and fs.status == "agreed"}
+        disputed = {fs.finding.repeats for fs in posted if fs.finding.repeats and fs.status == "disputed"}
+        conceded = {
+            fs.finding.repeats
+            for fs in self.findings.values()
+            if fs.status == "withdrawn"
+            and fs.finding.repeats
+            and self.said.get(fs.finding.repeats, {}).get(fs.judge) == "fixed"
+        } - disputed
         return [
             p
             for p in self.priors.values()
@@ -114,6 +131,7 @@ class ReviewState:
             and p.confirmed
             and p.level in ("P0", "P1")
             and p.id not in repeated
+            and p.id not in conceded
         ]
 
     def unchecked(self) -> list[Prior]:
@@ -136,14 +154,25 @@ class ReviewState:
         p = self._declined(f.repeats)
         if p is not None and (level != "P0" or p.reraise or p.reraised):
             return "declined by author"
-        if f.repeats is None and level != "P0":
-            for d in self.priors.values():
-                if d.status != "declined" or not isinstance(d.line, int) or d.path != f.file:
-                    continue
-                if LEVEL_ORDER[level] < LEVEL_ORDER.get(d.level, LEVEL_ORDER["P2"]):
-                    continue  # more severe than the declined prior: another defect, not a re-raise missing its link
-                if f.line_start <= d.line + OVERLAP and f.line_end >= d.line - OVERLAP:
-                    return f"overlaps declined {d.id}"
+        d = self._near_declined(f)
+        if d is not None and level == "P2":
+            return f"overlaps declined {d.id}"
+        return None
+
+    def _near_declined(self, f: Finding) -> Prior | None:
+        """A declined prior an unlinked, non-P0 finding sits within OVERLAP lines of, in the same file, at no lower
+        a level: maybe a re-raise whose `repeats` the model forgot. A P2 there is dropped; a P1 may be another
+        defect on a neighbouring line, so it goes to the judge with the prior named (`near_declined`)."""
+        level = level_of(f)
+        if f.repeats is not None or level == "P0":
+            return None
+        for d in self.priors.values():
+            if d.status != "declined" or not isinstance(d.line, int) or d.path != f.file:
+                continue
+            if LEVEL_ORDER[level] < LEVEL_ORDER.get(d.level, LEVEL_ORDER["P2"]):
+                continue  # more severe than the declined prior: another defect, not a re-raise missing its link
+            if f.line_start <= d.line + OVERLAP and f.line_end >= d.line - OVERLAP:
+                return d
         return None
 
     def _outside_delta(self, f: Finding) -> bool:
@@ -192,6 +221,10 @@ class ReviewState:
             fs = FindingState(
                 finding=f, side=side, round_found=round_no, original_severity=f.severity, original_origin=f.origin
             )
+            near = self._near_declined(f)
+            if near is not None:
+                fs.near_declined = near.id
+                self.log.append(f"round {round_no}: {side} {new_id} is near declined {near.id}, the judge checks it")
             self.findings[new_id] = fs
             added.append(fs)
         return added

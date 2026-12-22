@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pr_duet.diff import DiffMap, anchor
 from pr_duet.forge import marker
 from pr_duet.priors import RERAISE, Prior
-from pr_duet.state import FindingState, ReviewState
+from pr_duet.state import LEVEL_ORDER, FindingState, ReviewState
 
 ALERT = {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
 NAME = {"claude": "Claude", "codex": "Codex"}
@@ -152,13 +152,30 @@ def _clean_note(state: ReviewState, meta: RenderMeta, omitted: int) -> str:
 
 
 def _unchecked_note(state: ReviewState) -> str:
-    """Names the earlier confirmed blockers the brief left out for length: nobody checked whether they are fixed."""
+    """Names the earlier confirmed blockers the brief left out for length, and says so when pr-duet's earlier
+    findings could not be read at all: nobody checked whether they are fixed."""
+    notes = []
+    if state.priors_unread:
+        notes.append(
+            "Not checked: pr-duet's earlier findings on this PR could not be read, so an earlier blocker may still "
+            "be open."
+        )
     left = state.unchecked()
-    if not left:
-        return ""
-    urls = ", ".join(p.url for p in left)
-    what = "finding was" if len(left) == 1 else "findings were"
-    return f"Not checked: {len(left)} earlier P0 or P1 {what} left out of the reviewers' brief for length: {urls}"
+    if left:
+        urls = ", ".join(p.url for p in left)
+        what = "finding was" if len(left) == 1 else "findings were"
+        notes.append(
+            f"Not checked: {len(left)} earlier P0 or P1 {what} left out of the reviewers' brief for length: {urls}"
+        )
+    return "\n\n".join(notes)
+
+
+def _shown_level(fs: FindingState, carried: Prior | None) -> str:
+    """A repeat of a carried blocker is shown and counted at the more severe of its level and the blocker's: a
+    disputed repeat leaves the earlier confirmed blocker standing."""
+    if carried is None:
+        return fs.level
+    return min(fs.level, carried.level, key=lambda level: LEVEL_ORDER.get(level, LEVEL_ORDER["P2"]))
 
 
 def _blocking(fs: FindingState) -> bool:
@@ -203,8 +220,20 @@ def _body_sections(
     """The sections under the list: still open from earlier reviews, findings outside the diff, pre-existing."""
     lines: list[str] = []
     if still_open or carried:
+        word = "unconfirmed" if style == "facts" else "disputed"
+        blockers = {p.id: p for p in state.carried()}
         lines += ["", "### Still open from earlier reviews", ""]
-        lines += [f"- {fs.level} {_safe(_one_line(fs.finding.claim))} \u2014 earlier: {url}" for fs, url in still_open]
+        for fs, url in still_open:
+            claim = _safe(_one_line(fs.finding.claim))
+            blocker = blockers.get(fs.finding.repeats or "")
+            if blocker is not None:  # the repeat did not end agreed: the earlier confirmed blocker stands
+                lines.append(
+                    f"- {_shown_level(fs, blocker)} {claim} \u2014 earlier: {url}. Confirmed earlier and still "
+                    f"blocking; this review's repeat of it is {word}."
+                )
+            else:
+                tag = fs.level if fs.status == "agreed" else f"{fs.level}, {word}"
+                lines.append(f"- {tag} {claim} \u2014 earlier: {url}")
         lines += [f"- {p.level} {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}" for p in carried]
     if in_body:
         lines += ["", "### Findings outside the diff", ""]
@@ -257,10 +286,11 @@ def render_review(
         keep = [fs for fs in posted if _blocking(fs)]
         omitted = len(posted) - len(keep)
         posted = keep
-    # earlier confirmed blockers still open: they block in every variant. One a listed finding repeats (a disputed
-    # repeat) is listed by that finding, not twice.
-    listed = {fs.finding.repeats for fs in posted if fs.finding.repeats}
-    carried = [p for p in state.carried() if p.id not in listed]
+    # earlier confirmed blockers still open: they block in every variant. One a listed introduced finding repeats
+    # (a disputed repeat) is listed by that finding, not twice, at the blocker's level or higher.
+    blockers = {p.id: p for p in state.carried()}
+    listed = {fs.finding.repeats for fs in posted if fs.finding.repeats and not fs.pre_existing}
+    carried = [p for p in blockers.values() if p.id not in listed]
     n_agreed = sum(1 for fs in posted if fs.status == "agreed")
     n_disputed = len(posted) - n_agreed
     head_marker = marker(meta.head, meta.rounds, n_agreed, n_disputed)
@@ -275,7 +305,7 @@ def render_review(
     # P0 to P2 count what this PR did; a defect already at base is counted, listed and explained apart from them
     by_level = {"P0": 0, "P1": 0, "P2": 0}
     for fs in introduced:
-        by_level[fs.level] += 1
+        by_level[_shown_level(fs, blockers.get(fs.finding.repeats or ""))] += 1
     for p in carried:
         by_level[p.level] += 1
     comments, in_body, still_open = _place(state, dm, style, introduced)

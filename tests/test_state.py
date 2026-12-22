@@ -447,11 +447,13 @@ def test_overlap_backstop_spares_a_finding_more_severe_than_the_declined_prior()
     assert [fs.finding.id for fs in added] == ["X1"] and st.dropped == []
 
 
-def test_overlap_backstop_drops_an_unlinked_p1_near_a_declined_p1():
+def test_overlap_backstop_keeps_an_unlinked_p1_near_a_declined_p1_for_the_judge():
+    # a P1 on a neighbouring line may be another defect: it goes to the judge with the declined prior named
     st = with_priors(prior(level="P1"))
     st.settle_priors({"claude": [ps("G1", "declined")], "codex": [ps("G1", "open")]})
     added = st.add_findings("codex", [finding("X1", file="f.py", line_start=51, line_end=51)], 1)
-    assert added == [] and st.dropped[0]["reason"] == "overlaps declined G1"
+    assert [fs.finding.id for fs in added] == ["X1"] and st.dropped == []
+    assert added[0].near_declined == "G1" and any("near declined G1" in line for line in st.log)
 
 
 def test_overlap_backstop_window_is_three_lines():
@@ -672,11 +674,22 @@ def test_an_unsettled_prior_is_not_carried():
 def test_an_agreed_repeat_replaces_the_carry_and_a_withdrawn_or_disputed_one_does_not():
     st = settled(blocker())
     st.add_findings("codex", [finding("X1", file="a.py", line_start=5, line_end=5, repeats="G1")], 1)
-    st.findings["X1"].status = "withdrawn"
+    st.findings["X1"].status = "withdrawn"  # both said open: the other reviewer never called it fixed
     assert [p.id for p in st.carried()] == ["G1"]
     st.findings["X1"].status = "agreed"
     assert st.carried() == []
     st.findings["X1"].status = "disputed"  # not settled this run: the earlier confirmed blocker stands
+    assert [p.id for p in st.carried()] == ["G1"]
+
+
+def test_a_withdrawn_repeat_settles_the_carry_when_the_other_reviewer_said_fixed():
+    # codex alone called G1 open and repeated it; claude said fixed and refuted the repeat; codex withdrew it
+    st = with_priors(blocker())
+    st.settle_priors({"claude": [ps("G1", "fixed")], "codex": [ps("G1", "open")]})
+    st.add_findings("codex", [finding("X1", file="a.py", line_start=5, line_end=5, repeats="G1")], 1)
+    st.findings["X1"].status = "withdrawn"
+    assert st.carried() == []
+    st.findings["X1"].status = "disputed"  # not conceded: the earlier confirmed blocker stands
     assert [p.id for p in st.carried()] == ["G1"]
 
 

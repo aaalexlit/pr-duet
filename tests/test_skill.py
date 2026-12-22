@@ -44,6 +44,10 @@ def test_loop_skill_reads_a_clean_review_without_a_table():
     text = (ROOT / "skills" / "pr-duet-loop" / "SKILL.md").read_text()
     assert "`| Level | Count |` table" in text
     assert "its second line starts with `pr-duet found no issues`, reply with every count as 0" in text
+    # an unchecked earlier blocker is no clean result, though the counts are all 0
+    assert "every line of `review.md` that starts with `Not checked:`" in text
+    assert "- Any `Not checked:` line:" in text
+    assert text.index("- Any `Not checked:` line:") < text.index("- P0 + P1 + P2 = 0: the PR is clean")
     st = ReviewState(4, 0.5)
     st.end_round(1)
     body = render_review(st, DiffMap(), RenderMeta("a" * 40, 1)).body

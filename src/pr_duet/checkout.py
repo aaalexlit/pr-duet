@@ -369,7 +369,9 @@ class Checkout:
     scope: dict = field(default_factory=lambda: {"mode": "full", "reason": "no --since"})
 
 
-def _delta(clone: Path, since: str, head_sha: str, patch: str, env: dict | None) -> tuple[str, str | None, str | None]:
+def _delta(
+    clone: Path, since: str, base_sha: str, head_sha: str, patch: str, env: dict | None
+) -> tuple[str, str | None, str | None]:
     """(delta patch, reason, normalized since). The reason is None when a delta was taken, and then the patch and
     the sha are set; otherwise only the reason is. `since` is untrusted (a watcher passes what it stored): it is
     checked as a full hex sha before any git call and goes to git only as its own argument, never through a
@@ -377,13 +379,19 @@ def _delta(clone: Path, since: str, head_sha: str, patch: str, env: dict | None)
     if not _SHA40.fullmatch(since):
         return "", "since is not a full 40-character hex sha", None
     try:
-        return _delta_checked(clone, since.lower(), head_sha, patch, env)
+        return _delta_checked(clone, since.lower(), base_sha, head_sha, patch, env)
     except Exception as e:  # an OSError from git (argv too long) is not a CheckoutError, and must not fail the run
         return "", f"delta diff failed: {type(e).__name__}", None
 
 
+def _changed_paths(clone: Path, spec: list[str], env: dict | None) -> set[str]:
+    """Every path `git diff <spec>` names, both sides of a rename, unquoted (-z)."""
+    out = git(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", *spec], cwd=clone, env=env)
+    return {n for n in out.split("\0") if n}
+
+
 def _delta_checked(
-    clone: Path, since: str, head_sha: str, patch: str, env: dict | None
+    clone: Path, since: str, base_sha: str, head_sha: str, patch: str, env: dict | None
 ) -> tuple[str, str | None, str | None]:
     if since == head_sha.lower():
         return "", "since equals head: nothing changed since it", None
@@ -398,7 +406,7 @@ def _delta_checked(
         git(["merge-base", "--is-ancestor", since, head_sha], cwd=clone, env=env)
     except CheckoutError:
         return "", "since is not an ancestor of head (force-push or rebase)", None
-    # every path the PR diff names, a deleted file and a rename's old name too: a deletion since `since` is scope
+    # every path the PR diff names, a deleted file and a rename's old name too, so the delta diff sees them
     paths = sorted(parse_new_side(patch).paths)
     if not paths:  # an empty pathspec would mean every path
         return "", "the PR diff has no paths to limit the delta to", None
@@ -408,6 +416,17 @@ def _delta_checked(
         return "", "the delta diff failed", None
     if not delta.strip():  # an empty scope would review nothing: what changed is outside the PR's paths
         return "", "nothing in the PR diff's paths changed since it", None
+    # A file the PR changed at `since` and has since put back to its base version is in neither patch's paths, yet
+    # a caller of what it took away can break. A deleted or renamed file has no new-side line to anchor a finding
+    # on (a caller still importing it). Neither fits the delta line map: review the whole diff.
+    reverted = (
+        _changed_paths(clone, [since, head_sha], env) & _changed_paths(clone, [f"{base_sha}...{since}"], env)
+    ) - set(paths)
+    if reverted:
+        return "", "a file changed since it is back to its base version", None
+    dm = parse_new_side(delta)
+    if dm.paths - set(dm.files):
+        return "", "a file was deleted or renamed since it", None
     return delta, None, since
 
 
@@ -473,7 +492,7 @@ def prepare(
         scope: dict = {"mode": "full", "reason": "no --since"}
         delta_patch, delta_lines, delta_since = "", None, None
         if since is not None:
-            delta_patch, why, delta_since = _delta(clone, since, head_sha, patch, env)
+            delta_patch, why, delta_since = _delta(clone, since, base_sha, head_sha, patch, env)
             if why is None:
                 (inputs / "delta.patch").write_text(delta_patch, encoding="utf-8", newline="")
                 delta_lines = intersect_added(parse_new_side(patch), parse_new_side(delta_patch))

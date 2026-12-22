@@ -662,14 +662,37 @@ def _commit_on(clone: Path, start: str, changes: dict[str, str | None], branch: 
     return _git_out(["git", "rev-parse", "HEAD"], clone)
 
 
-def test_prepare_since_puts_a_file_deleted_since_it_in_scope(remote_and_clone, tmp_path: Path):
+def test_prepare_since_with_a_file_deleted_since_it_falls_back(remote_and_clone, tmp_path: Path):
+    # a caller still importing the deleted file breaks, and the deleted file has no new-side line to anchor on
     bare, clone, base, head = remote_and_clone
     run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
-    new_head = _commit_on(clone, head, {"app.py": None})
+    new_head = _commit_on(clone, head, {"app.py": None, ".mcp.json": '{"a": 1}'})
     wt = tmp_path / "wt"
     co = prepare(clone, wt, base, new_head, None, since=head)
-    assert co.scope == {"mode": "delta", "since": head}
-    assert "-print(2)" in co.delta_patch and "deleted file" in co.delta_patch
+    _assert_full(co, wt, "a file was deleted or renamed since it")
+    remove_worktree(clone, wt)
+
+
+def test_prepare_since_with_a_file_renamed_since_it_falls_back(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
+    since = _commit_on(clone, head, {"app.py": "".join(f"line {i}\n" for i in range(20))})
+    run(["git", "mv", "app.py", "app2.py"], clone)
+    new_head = _commit_on(clone, "", {".mcp.json": '{"a": 1}'})
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=since)
+    _assert_full(co, wt, "a file was deleted or renamed since it")
+    remove_worktree(clone, wt)
+
+
+def test_prepare_since_with_a_file_put_back_to_base_falls_back(remote_and_clone, tmp_path: Path):
+    # app.py is back to base, so neither patch names it, but its caller may have broken; .mcp.json keeps a delta
+    bare, clone, base, head = remote_and_clone
+    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
+    new_head = _commit_on(clone, head, {"app.py": "print(1)\n", ".mcp.json": '{"a": 1}'})
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=head)
+    _assert_full(co, wt, "back to its base version")
     remove_worktree(clone, wt)
 
 

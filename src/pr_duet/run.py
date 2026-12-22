@@ -194,8 +194,9 @@ def suggest_event(state: ReviewState) -> str:
     if any(fs.status == "agreed" and fs.finding.severity == "blocking" for fs in introduced):
         return "request-changes"
     if not any(fs.status in ("agreed", "disputed") for fs in introduced) and not state.active():
-        # an earlier confirmed blocker the brief left out for length was not checked: it may still be open
-        return "comment" if state.unchecked() else "approve"
+        # an earlier confirmed blocker the brief left out for length, or pr-duet's earlier comments that could not
+        # be read, were not checked: one may still be open
+        return "comment" if state.unchecked() or state.priors_unread else "approve"
     return "comment"
 
 
@@ -428,7 +429,7 @@ def _existing_comments(
         fetched = forge.pr_comments(gh, target)
     except forge.ForgeError as e:
         _say(err, f"could not read the PR's existing comments; reviewing without them ({str(e).splitlines()[0]})")
-        return [], 0, {"error": str(e)}, []
+        return [], 0, {"error": str(e), "priors_unread": True}, []
     # an inline comment in the facts style carries no marker of its own, so it is known by the marked review it was
     # posted with. A marker is text anyone can type, so a marked comment or review counts as pr-duet's only when its
     # author passes the write check below, like any other comment; otherwise it is dropped (not a prior, not kept).
@@ -485,6 +486,10 @@ def _existing_comments(
     own_bodies = [c.body for c in marked_all if c.kind == "review" and trusted(c)]  # re-raises posted in a body
     priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}", own_bodies)
     withheld = sum(c.author in unchecked for c in others)
+    # a marked comment whose author's check failed may be one of pr-duet's earlier findings, now left out
+    priors_unread = any(c.author in unchecked for c in marked_all)
+    if priors_unread:
+        _say(err, "could not check the authors of some earlier pr-duet comments; their findings were not checked")
     no_write = sorted({c.author for c in others + marked_all if not trusted(c)} - set(unchecked))
     if fallback:
         _say(
@@ -505,6 +510,7 @@ def _existing_comments(
             "unchecked": sorted(unchecked),
             "write_check": "author_association" if fallback else "permission",
             "threads": resolution,
+            "priors_unread": priors_unread,
         },
         priors,
     )
@@ -586,7 +592,15 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 # a copy in the worktree could leak through. Nothing from [repos].link goes in.
                 _say(err, f"network off: trusted files not copied ({', '.join(link.link)})")
                 link = None
-            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env, since=opts.since)
+            # without pr-duet's earlier findings no prior is open, so a delta would drop a re-report of an earlier
+            # blocker as outside it: review the whole diff
+            priors_unread = bool(run.data["pr_comments"].get("priors_unread"))
+            since = None if priors_unread else opts.since
+            checkout = co.prepare(clone, worktree, info.base_sha, info.head_sha, link, env=gh.env, since=since)
+            if priors_unread and opts.since is not None:
+                why = "earlier pr-duet findings could not be read"
+                checkout.scope = {"mode": "full", "reason": why}
+                checkout.warnings.append(f"--since ignored, reviewing the whole diff: {why}")
             run.data["scope"] = checkout.scope
             run.data["checkout"] = {
                 "clone": str(clone),
@@ -607,6 +621,7 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
 
             state = ReviewState(cfg.max_rounds, cfg.min_confidence)
             state.set_priors(priors)
+            state.priors_unread = priors_unread
             state.delta = checkout.delta_lines
             # The reviewers' own gh calls read GitHub as the run's account too, whichever account is active,
             # through a config dir in the owner-only run dir: outside the worktree and its caches, where a

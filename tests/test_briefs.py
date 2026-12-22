@@ -99,6 +99,8 @@ def test_round1_brief_delta_section():
     assert "## Delta review" in text and f"`{since}`" in text
     assert "anchor on the line just before or just after the removal" in text
     assert "`.pr-duet/delta.patch`" in text and "outside the delta" in text
+    assert "a blocking security defect: that one is kept wherever it is" in text
+    assert "report it at its real location even outside the delta" in text
     assert text.index("## Delta review") < text.index("## Tools and limits")
 
 
@@ -672,3 +674,19 @@ def test_priors_rule_asks_to_report_an_open_prior_again():
         "If a prior is `open` and its defect is still at head, report it again as a finding with `repeats` set to "
         "it. It is kept wherever it is."
     ) in text
+
+
+def test_cross_brief_names_the_declined_prior_an_unlinked_p1_sits_near():
+    g = _prior(9, level="P1", line=40, claim="Missing retry.", status="declined")
+    st = ReviewState(4, 0.5)
+    st.set_priors([g])
+    st.add_findings("claude", [finding("C1", line_start=41, line_end=41, claim="Wrong recipient")], 1)
+    st.end_round(1)
+    assert st.findings["C1"].near_declined == "G9"
+    text = cross_brief(ctx(side="codex", priors=[g]), 2, st.inputs_for("codex").to_judge, [])
+    assert "sits within a few lines of an earlier finding the author declined" in text
+    assert '"id": "G9"' in text and '"claim": "Missing retry."' in text and "`refute` it" in text
+    plain = ReviewState(4, 0.5)
+    plain.add_findings("claude", [finding("C1")], 1)
+    plain.end_round(1)
+    assert "the author declined" not in cross_brief(ctx(side="codex"), 2, plain.inputs_for("codex").to_judge, [])

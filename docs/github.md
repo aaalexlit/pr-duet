@@ -97,7 +97,9 @@ REST does not say whether an inline comment's thread is resolved. `forge.thread_
 
 When any comment is left out, withheld or cut, the brief tells the reviewers that no defect counts as still open. Each one is checked against the code at head, because a missing comment may be the one saying the defect was fixed. When no comment is kept at all, the section is omitted. How reviewers use the section is in [review-protocol.md](review-protocol.md).
 
-`run.json` records `pr_comments`: `fetched`, `kept`, `no_write_access`, `unchecked`, `write_check` (`permission` or `author_association`) and `threads` (`read`, `error`, or `none` when there was no inline comment).
+`run.json` records `pr_comments`: `fetched`, `kept`, `no_write_access`, `unchecked`, `write_check` (`permission` or `author_association`), `threads` (`read`, `error`, or `none` when there was no inline comment) and `priors_unread`.
+
+`priors_unread` is true when the comments could not be fetched at all, or when a comment marked as pr-duet's has an author whose write check failed: either way an earlier pr-duet finding may be missing from the priors, so an open blocker would neither be carried nor kept outside a delta. The run then ignores `--since` and reviews the whole diff (`scope` reason `earlier pr-duet findings could not be read`), sets `ReviewState.priors_unread`, the review says `Not checked: pr-duet's earlier findings on this PR could not be read, ...` ([rendering.md](rendering.md)), and `run.suggest_event` does not suggest `approve`.
 
 ## Review event and the gate
 
@@ -113,7 +115,7 @@ The default is `--event` when given, else `run.suggest_event`. It looks only at 
 
 - Any carried open blocker (a confirmed P0 or P1 from an earlier review that settled `open` and no agreed finding repeats; [review-protocol.md](review-protocol.md#carried-open-blockers)) suggests `request-changes`.
 - Any agreed blocking finding suggests `request-changes`.
-- No agreed and no disputed finding suggests `approve`, unless a confirmed P0 or P1 prior was left out of the brief for length and so not checked (`ReviewState.unchecked()`): then `comment`.
+- No agreed and no disputed finding suggests `approve`, unless a confirmed P0 or P1 prior was left out of the brief for length and so not checked (`ReviewState.unchecked()`), or pr-duet's earlier comments could not be read (`ReviewState.priors_unread`): then `comment`.
 - Anything else suggests `comment`.
 
 ## The idempotency marker

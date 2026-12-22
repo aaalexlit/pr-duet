@@ -515,6 +515,7 @@ def test_existing_comments_by_writers_reach_both_reviewers(env, capsys):
         "unchecked": [],
         "write_check": "permission",
         "threads": "read",
+        "priors_unread": False,
     }
     assert "without write access: stranger" in capsys.readouterr().err
 
@@ -827,6 +828,7 @@ def test_without_push_access_comments_are_judged_by_author_association(env, caps
         "unchecked": [],
         "write_check": "author_association",
         "threads": "read",
+        "priors_unread": False,
     }
     assert "cannot read the repository's collaborator permissions" in capsys.readouterr().err
 
@@ -945,6 +947,54 @@ def test_unreadable_existing_comments_do_not_stop_the_review(env, capsys):
     assert "reviewing without them" in capsys.readouterr().err
     run_json = json.loads((run_dir_of(env) / "run.json").read_text())
     assert "HTTP 403" in run_json["pr_comments"]["error"]
+
+
+def test_unreadable_earlier_findings_force_a_full_review_and_no_approve(env, capsys):
+    # with no prior known to be open, a delta would drop a re-report of an earlier blocker as outside it
+    gh, ghrun = gh_for(env["head"], env["base"])
+    ghrun.responses = {"api repos/o/r/issues/7/comments": (1, "", "gh: Forbidden (HTTP 403)"), **ghrun.responses}
+    _, factory = _two_round_runners()
+    env["opts"].dry_run, env["opts"].since = True, env["base"]
+    assert review(env["opts"], env["cfg"], gh=gh, make_runners=factory, isatty=False) == EXIT_OK
+    run_json = json.loads((run_dir_of(env) / "run.json").read_text())
+    assert run_json["pr_comments"]["priors_unread"] is True
+    assert run_json["scope"] == {"mode": "full", "reason": "earlier pr-duet findings could not be read"}
+    assert "--since ignored, reviewing the whole diff: earlier pr-duet findings could not be read" in (
+        capsys.readouterr().err
+    )
+    assert "Not checked: pr-duet's earlier findings on this PR could not be read" in run_json["review"]["body"]
+
+
+def test_a_failed_write_check_on_pr_duets_own_comments_marks_the_priors_unread(env):
+    gh, ghrun = gh_for(
+        env["head"],
+        env["base"],
+        reviews=[{"id": 6, "user": {"login": "me"}, "body": "<!-- pr-duet head=abc rounds=2 agreed=1 disputed=0 -->"}],
+        review_comments=[
+            {
+                "id": 13,
+                "user": {"login": "me"},
+                "path": "app.py",
+                "line": 4,
+                "pull_request_review_id": 6,
+                "body": "<!-- pr-duet:C1 status=agreed level=P1 -->\n> **P1, agreed by both reviewers** Old.",
+            }
+        ],
+    )
+    ghrun.responses = {
+        "api repos/o/r/collaborators/me/permission": (1, "", "gh: API rate limit exceeded (HTTP 403)"),
+        **ghrun.responses,
+    }
+    kept, withheld, info, priors = _existing(env, gh)
+    assert priors == [] and withheld == 0 and info["priors_unread"] is True and info["unchecked"] == ["me"]
+
+
+def test_suggest_event_does_not_approve_when_earlier_findings_could_not_be_read():
+    st = ReviewState(4, 0.5)
+    st.end_round(1)
+    assert suggest_event(st) == "approve"
+    st.priors_unread = True
+    assert suggest_event(st) == "comment"
 
 
 def test_full_style_names_the_models_that_ran(env):

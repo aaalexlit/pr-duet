@@ -584,11 +584,52 @@ def test_a_disputed_repeat_keeps_the_carry_and_is_listed_once():
     assert [p.id for p in st.carried()] == ["G9"]
     full = render_review(st, diffmap(), RenderMeta(HEAD, 1))
     section = full.body.split("### Still open from earlier reviews\n\n", 1)[1].splitlines()
-    assert section[0] == f"- P1 Old one. \u2014 earlier: {PR_URL}#discussion_r9"
+    assert section[0] == (
+        f"- P1 Old one. \u2014 earlier: {PR_URL}#discussion_r9. Confirmed earlier and still blocking; this review's "
+        "repeat of it is disputed."
+    )
     assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" not in full.body and "| P1 | 1 |" in full.body
+    facts = render_review(st, diffmap(), RenderMeta(HEAD, 1), "facts").body
+    assert "this review's repeat of it is unconfirmed." in facts
     blocking = render_review(st, diffmap(), RenderMeta(HEAD, 1), blocking_only=True)
     assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" in blocking.body.splitlines()
     assert "No blocking findings" not in blocking.body
+
+
+def test_a_disputed_p2_repeat_of_a_carried_p1_is_counted_and_listed_as_p1():
+    st = carried_state([finding("C1", start=4, end=4, claim="Old one.", severity="non-blocking")])
+    st.findings["C1"].finding.repeats = "G9"
+    st.findings["C1"].status = "disputed"
+    body = render_review(st, diffmap(), RenderMeta(HEAD, 1)).body
+    assert "| P1 | 1 |" in body and "| P2 | 0 |" in body
+    assert f"- P1 Old one. \u2014 earlier: {PR_URL}#discussion_r9. Confirmed earlier and still blocking" in body
+
+
+def test_a_disputed_repeat_of_an_unconfirmed_prior_is_labelled():
+    from pr_duet.protocol import PriorStatus
+
+    st = ReviewState(4, 0.5)
+    p = mk_prior(9, "open", line=4)
+    p.confirmed = False
+    st.set_priors([p])
+    st.settle_priors({side: [PriorStatus("G9", "open", "r")] for side in ("claude", "codex")})
+    st.add_findings("claude", [finding("C1", start=4, end=4, claim="Old one.")], 1)
+    st.findings["C1"].finding.repeats = "G9"
+    st.findings["C1"].status, st.findings["C1"].awaiting = "disputed", "none"
+    st.end_round(1)
+    full = render_review(st, diffmap(), RenderMeta(HEAD, 1)).body
+    assert f"- P1, disputed Old one. \u2014 earlier: {PR_URL}#discussion_r9" in full.splitlines()
+    facts = render_review(st, diffmap(), RenderMeta(HEAD, 1), "facts").body
+    assert f"- P1, unconfirmed Old one. \u2014 earlier: {PR_URL}#discussion_r9" in facts.splitlines()
+
+
+def test_unread_priors_are_named_in_the_clean_review():
+    st = ReviewState(4, 0.5)
+    st.priors_unread = True
+    st.end_round(1)
+    body = render_review(st, DiffMap(), RenderMeta(HEAD, 1)).body
+    assert body.splitlines()[1].startswith("pr-duet found no issues")
+    assert any(line.startswith("Not checked: pr-duet's earlier findings") for line in body.splitlines())
 
 
 def test_an_unchecked_blocker_is_named_in_the_clean_and_the_full_review():
