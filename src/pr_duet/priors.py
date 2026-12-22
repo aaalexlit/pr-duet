@@ -67,14 +67,31 @@ def parse_head(body: str) -> tuple[str, str, bool, bool]:
     return "?", "", reraise, False
 
 
-def build(own_inline: list[PRComment], replies: list[PRComment], pr_url: str) -> list[Prior]:
-    """A prior per own inline comment, in the order given, with the replies of its thread by `created_at`."""
+def _body_reraises(body: str) -> list[int]:
+    """The comment ids the re-raise lines of a review body link to. A re-raise with no line to anchor to, or one
+    folded into the body after GitHub refused its anchor, is rendered there as in a comment: the RERAISE line
+    followed by the finding's `> [!` alert line. A RERAISE line elsewhere (quoted in evidence) marks nothing."""
+    lines = body.splitlines()
+    out: list[int] = []
+    for i, line in enumerate(lines[:-1]):
+        if line.startswith(RERAISE) and lines[i + 1].startswith("> [!"):
+            out += [int(m) for m in re.findall(r"discussion_r(\d+)", line[len(RERAISE) :])]
+    return out
+
+
+def build(
+    own_inline: list[PRComment], replies: list[PRComment], pr_url: str, own_bodies: list[str] | tuple = ()
+) -> list[Prior]:
+    """A prior per own inline comment, in the order given, with the replies of its thread by `created_at`.
+    `own_bodies`: the bodies of pr-duet's own earlier reviews, for the re-raises posted there."""
     out = []
     by_id = {c.id: c for c in own_inline}
     reraised: set[int] = set()
     for c in own_inline:
         first = _reraise_rest(c.body) or ""  # a body may end exactly at the marker
         reraised.update(int(m) for m in re.findall(r"discussion_r(\d+)", first) if int(m) in by_id and int(m) != c.id)
+    for body in own_bodies:
+        reraised.update(n for n in _body_reraises(body) if n in by_id)
     for c in own_inline:
         level, claim, reraise, confirmed = parse_head(c.body)
         line = "file" if c.file_level else c.line if c.line is not None else "outdated"

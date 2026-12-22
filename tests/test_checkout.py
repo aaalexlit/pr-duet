@@ -648,6 +648,54 @@ def test_prepare_since_writes_delta_patch(remote_and_clone, tmp_path: Path):
     remove_worktree(clone, wt)
 
 
+def _commit_on(clone: Path, start: str, changes: dict[str, str | None], branch: str = "more") -> str:
+    """Commit `changes` (path to text, None to delete) on `branch`, made from `start` if new; return the sha."""
+    if start:
+        run(["git", "checkout", "-q", "-B", branch, start], clone)
+    for name, text in changes.items():
+        if text is None:
+            run(["git", "rm", "-q", name], clone)
+        else:
+            (clone / name).write_text(text)
+            run(["git", "add", name], clone)
+    run(["git", "commit", "-q", "-m", "c"], clone)
+    return _git_out(["git", "rev-parse", "HEAD"], clone)
+
+
+def test_prepare_since_puts_a_file_deleted_since_it_in_scope(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
+    new_head = _commit_on(clone, head, {"app.py": None})
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=head)
+    assert co.scope == {"mode": "delta", "since": head}
+    assert "-print(2)" in co.delta_patch and "deleted file" in co.delta_patch
+    remove_worktree(clone, wt)
+
+
+def test_prepare_since_anchors_a_removal_on_its_neighbours(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
+    since = _commit_on(clone, head, {"app.py": "a\nb\nc\n"})
+    new_head = _commit_on(clone, "", {"app.py": "a\nc\n"})
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=since)
+    assert co.scope == {"mode": "delta", "since": since} and "-b" in co.delta_patch
+    assert co.delta_lines == {".mcp.json": set(), "app.py": {1, 2}}
+    remove_worktree(clone, wt)
+
+
+def test_prepare_since_with_nothing_changed_in_the_prs_paths_falls_back(remote_and_clone, tmp_path: Path):
+    bare, clone, base, head = remote_and_clone
+    run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)
+    since = _commit_on(clone, head, {"other.txt": "x\n"})
+    new_head = _commit_on(clone, "", {"other.txt": None})  # back to base: not in the PR diff
+    wt = tmp_path / "wt"
+    co = prepare(clone, wt, base, new_head, None, since=since)
+    _assert_full(co, wt, "nothing in the PR diff's paths changed")
+    remove_worktree(clone, wt)
+
+
 def _assert_full(co: Checkout, wt: Path, needle: str):
     assert co.scope["mode"] == "full" and needle in co.scope["reason"]
     assert co.since is None and co.delta_patch == "" and co.delta_lines is None

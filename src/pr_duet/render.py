@@ -151,6 +151,16 @@ def _clean_note(state: ReviewState, meta: RenderMeta, omitted: int) -> str:
     return note
 
 
+def _unchecked_note(state: ReviewState) -> str:
+    """Names the earlier confirmed blockers the brief left out for length: nobody checked whether they are fixed."""
+    left = state.unchecked()
+    if not left:
+        return ""
+    urls = ", ".join(p.url for p in left)
+    what = "finding was" if len(left) == 1 else "findings were"
+    return f"Not checked: {len(left)} earlier P0 or P1 {what} left out of the reviewers' brief for length: {urls}"
+
+
 def _blocking(fs: FindingState) -> bool:
     """What the blocking-only variant keeps: agreed, introduced P0 and P1."""
     return fs.status == "agreed" and not fs.pre_existing and fs.level in ("P0", "P1")
@@ -247,12 +257,18 @@ def render_review(
         keep = [fs for fs in posted if _blocking(fs)]
         omitted = len(posted) - len(keep)
         posted = keep
-    carried = state.carried()  # earlier confirmed blockers still open: they block in every variant
+    # earlier confirmed blockers still open: they block in every variant. One a listed finding repeats (a disputed
+    # repeat) is listed by that finding, not twice.
+    listed = {fs.finding.repeats for fs in posted if fs.finding.repeats}
+    carried = [p for p in state.carried() if p.id not in listed]
     n_agreed = sum(1 for fs in posted if fs.status == "agreed")
     n_disputed = len(posted) - n_agreed
     head_marker = marker(meta.head, meta.rounds, n_agreed, n_disputed)
     if not posted and not carried:
-        return Rendered(f"{head_marker}\n{_clean_note(state, meta, omitted)}\n")
+        unchecked = _unchecked_note(state)
+        return Rendered(
+            f"{head_marker}\n{_clean_note(state, meta, omitted)}\n" + (f"\n{unchecked}\n" if unchecked else "")
+        )
     counts = state.counts()
     introduced = [fs for fs in posted if not fs.pre_existing]
     pre_existing = [fs for fs in posted if fs.pre_existing]
@@ -294,6 +310,8 @@ def render_review(
         if fs.finding.id not in open_ids
     ]
     lines += ["", BLOCKING_LINE.format(word="unconfirmed" if facts else "disputed")]
+    if _unchecked_note(state):
+        lines += ["", _unchecked_note(state)]
     if omitted:
         lines += ["", _not_posted(omitted)]
     lines += _body_sections(state, style, still_open, carried, in_body, pre_existing)

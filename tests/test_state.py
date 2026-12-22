@@ -335,13 +335,13 @@ def reply(body="By design.", rid=2):
     return PRComment(kind="inline", id=rid, author="me", body=body, created_at="2026-01-01T00:00:00Z", thread=1)
 
 
-def prior(pid="G1", line=50, path="f.py", reraise=False, replies=True, **kw) -> Prior:
+def prior(pid="G1", line=50, path="f.py", reraise=False, replies=True, level="P2", **kw) -> Prior:
     return Prior(
         id=pid,
         comment_id=int(pid[1:]),
         path=path,
         line=line,
-        level="P2",
+        level=level,
         claim="old claim",
         reraise=reraise,
         confirmed=True,
@@ -439,6 +439,19 @@ def test_overlap_backstop_drops_unlinked_p2():
     )
     assert added == [] and st.dropped[0]["reason"] == "overlaps declined G1"
     assert any("overlaps declined G1" in line for line in st.log)
+
+
+def test_overlap_backstop_spares_a_finding_more_severe_than_the_declined_prior():
+    st = declined_state(line=20)  # a declined P2
+    added = st.add_findings("codex", [finding("X1", file="f.py", line_start=21, line_end=21)], 1)
+    assert [fs.finding.id for fs in added] == ["X1"] and st.dropped == []
+
+
+def test_overlap_backstop_drops_an_unlinked_p1_near_a_declined_p1():
+    st = with_priors(prior(level="P1"))
+    st.settle_priors({"claude": [ps("G1", "declined")], "codex": [ps("G1", "open")]})
+    added = st.add_findings("codex", [finding("X1", file="f.py", line_start=51, line_end=51)], 1)
+    assert added == [] and st.dropped[0]["reason"] == "overlaps declined G1"
 
 
 def test_overlap_backstop_window_is_three_lines():
@@ -656,12 +669,38 @@ def test_an_unsettled_prior_is_not_carried():
     assert with_priors(blocker()).carried() == []
 
 
-def test_a_posted_repeat_replaces_the_carry_and_a_withdrawn_one_does_not():
+def test_an_agreed_repeat_replaces_the_carry_and_a_withdrawn_or_disputed_one_does_not():
     st = settled(blocker())
     st.add_findings("codex", [finding("X1", file="a.py", line_start=5, line_end=5, repeats="G1")], 1)
     st.findings["X1"].status = "withdrawn"
     assert [p.id for p in st.carried()] == ["G1"]
     st.findings["X1"].status = "agreed"
     assert st.carried() == []
-    st.findings["X1"].status = "disputed"
+    st.findings["X1"].status = "disputed"  # not settled this run: the earlier confirmed blocker stands
+    assert [p.id for p in st.carried()] == ["G1"]
+
+
+def test_a_confirmed_blocker_left_out_of_the_brief_is_unchecked():
+    st = settled(blocker("G1"), blocker("G2"), blocker("G3", level="P2"), blocker("G4", confirmed=False), shown={"G2"})
+    assert [p.id for p in st.unchecked()] == ["G1"]
+    assert with_priors(blocker()).unchecked() == []  # nothing settled yet: nothing known to be left out
+
+
+def test_a_merged_repeat_passes_its_link_to_the_survivor():
+    st = settled(blocker())
+    st.add_findings("claude", [finding("C1", file="a.py", line_start=5, line_end=5, repeats="G1")], 1)
+    st.add_findings("codex", [finding("X1", file="a.py", line_start=5, line_end=5)], 1)
+    st.end_round(1)
+    st.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")]), 2)
+    st.apply_cross("claude", cross([verdict("X1", "confirm")]), 2)
+    assert st.findings["X1"].finding.repeats == "G1"
     assert st.carried() == []
+
+
+def test_a_merged_repeat_does_not_overwrite_the_survivors_link():
+    st = settled(blocker("G1"), blocker("G2"))
+    st.add_findings("claude", [finding("C1", repeats="G2")], 1)
+    st.add_findings("codex", [finding("X1", repeats="G1")], 1)
+    st.end_round(1)
+    st.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")]), 2)
+    assert st.findings["X1"].finding.repeats == "G1"

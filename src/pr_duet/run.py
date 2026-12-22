@@ -194,7 +194,8 @@ def suggest_event(state: ReviewState) -> str:
     if any(fs.status == "agreed" and fs.finding.severity == "blocking" for fs in introduced):
         return "request-changes"
     if not any(fs.status in ("agreed", "disputed") for fs in introduced) and not state.active():
-        return "approve"
+        # an earlier confirmed blocker the brief left out for length was not checked: it may still be open
+        return "comment" if state.unchecked() else "approve"
     return "comment"
 
 
@@ -481,7 +482,8 @@ def _existing_comments(
     own_ids = {c.id for c in own_inline}
     replies = [c for c in kept if c.kind == "inline" and c.thread in own_ids and c.id not in own_ids]
     kept = [c for c in kept if not (c.kind == "inline" and c.thread in own_ids)]
-    priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}")
+    own_bodies = [c.body for c in marked_all if c.kind == "review" and trusted(c)]  # re-raises posted in a body
+    priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}", own_bodies)
     withheld = sum(c.author in unchecked for c in others)
     no_write = sorted({c.author for c in others + marked_all if not trusted(c)} - set(unchecked))
     if fallback:
@@ -757,6 +759,13 @@ def _review(opts, cfg, gh, make_runners, ask, out, err, isatty) -> int:
                 return doc
 
             prior_ids = frozenset(p.id for p in shown_priors(priors))
+            left_out = [p.id for p in priors if p.id not in prior_ids and p.confirmed and p.level in ("P0", "P1")]
+            if left_out:
+                _say(
+                    err,
+                    f"{len(left_out)} earlier confirmed P0/P1 findings were left out of the brief for length and are "
+                    f"not checked this run: {_shown(left_out)}",
+                )
 
             def parse_findings_for(side):
                 return lambda raw: parse_findings(_require(raw), side, prior_ids=prior_ids)

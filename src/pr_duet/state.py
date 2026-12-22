@@ -72,6 +72,7 @@ class ReviewState:
         self.log: list[str] = []
         self.priors: dict[str, Prior] = {}
         self.shown: set[str] = set()  # the priors the round-1 brief listed: only these were settled by the reviewers
+        self.settled = False  # settle_priors ran: `shown` says which priors the brief listed
         # new-side lines a delta review (`--since`) puts in scope, per file; None: a full review, all in scope
         self.delta: dict[str, set[int]] | None = None
 
@@ -83,6 +84,7 @@ class ReviewState:
         """Declined if either reviewer says so and a writer replied; fixed if both say so; else open.
         `shown` names the priors the brief listed (briefs.shown_priors); None: all of them."""
         self.shown = set(self.priors) if shown is None else set(shown) & set(self.priors)
+        self.settled = True
         for p in self.priors.values():
             said = [s.status for statuses in docs.values() for s in statuses if s.id == p.id]
             if "declined" in said and not p.replies:
@@ -101,8 +103,9 @@ class ReviewState:
 
     def carried(self) -> list[Prior]:
         """Carried open blockers: confirmed P0 and P1 priors the brief showed, that settled open and that no
-        posted finding repeats. Each still blocks, though no reviewer reported it again this run."""
-        repeated = {fs.finding.repeats for fs in self.posted() if fs.finding.repeats}
+        agreed finding repeats. Each still blocks, though no reviewer reported it again this run. A disputed repeat
+        replaces nothing: the reviewers did not settle it, so the earlier confirmed blocker stands."""
+        repeated = {fs.finding.repeats for fs in self.posted() if fs.finding.repeats and fs.status == "agreed"}
         return [
             p
             for p in self.priors.values()
@@ -112,6 +115,13 @@ class ReviewState:
             and p.level in ("P0", "P1")
             and p.id not in repeated
         ]
+
+    def unchecked(self) -> list[Prior]:
+        """Confirmed P0 and P1 priors the brief left out for length: no reviewer checked them, so whether each is
+        still open is unknown. They are not carried, but the review says so and does not suggest approve."""
+        if not self.settled:
+            return []
+        return [p for p in self.priors.values() if p.id not in self.shown and p.confirmed and p.level in ("P0", "P1")]
 
     def _declined(self, pid: str | None) -> Prior | None:
         p = self.priors.get(pid) if pid else None
@@ -130,6 +140,8 @@ class ReviewState:
             for d in self.priors.values():
                 if d.status != "declined" or not isinstance(d.line, int) or d.path != f.file:
                     continue
+                if LEVEL_ORDER[level] < LEVEL_ORDER.get(d.level, LEVEL_ORDER["P2"]):
+                    continue  # more severe than the declined prior: another defect, not a re-raise missing its link
                 if f.line_start <= d.line + OVERLAP and f.line_end >= d.line - OVERLAP:
                     return f"overlaps declined {d.id}"
         return None
@@ -280,6 +292,10 @@ class ReviewState:
             fs.status, fs.awaiting, fs.merged_into = "merged", "none", v.duplicate_of or ""
             survivor = self.findings[fs.merged_into]
             survivor.found_by_both = True
+            if fs.finding.repeats and not survivor.finding.repeats:
+                # the same defect: the link to the earlier finding it repeats must not go with the merged one
+                survivor.finding.repeats = fs.finding.repeats
+                self.log.append(f"round {round_no}: {survivor.finding.id} repeats {fs.finding.repeats}, from {v.id}")
             if survivor.status in ("withdrawn", "merged", "disputed"):
                 self.log.append(
                     f"round {round_no}: {v.id} merged into {survivor.finding.id}, which is {survivor.status}"

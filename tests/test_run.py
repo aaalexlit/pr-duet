@@ -1775,6 +1775,13 @@ def test_suggest_event_requests_changes_for_a_carried_open_blocker():
     assert suggest_event(_open_prior_state("P2")) == "approve"
 
 
+def test_suggest_event_does_not_approve_with_an_unchecked_blocker():
+    st = _open_prior_state()
+    st.settle_priors({}, shown=set())  # the brief left G9 out for length
+    st.end_round(1)
+    assert st.carried() == [] and [p.id for p in st.unchecked()] == ["G9"] and suggest_event(st) == "comment"
+
+
 def test_suggest_event_requests_changes_for_an_agreed_p1_repeating_an_open_prior():
     from pr_duet.protocol import Finding
 

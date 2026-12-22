@@ -111,9 +111,9 @@ The gate prints the rendered review, then `Suggested event from the findings: <e
 
 The default is `--event` when given, else `run.suggest_event`. It looks only at introduced findings; pre-existing ones never count against the PR:
 
-- Any carried open blocker (a confirmed P0 or P1 from an earlier review that settled `open` and no posted finding repeats; [review-protocol.md](review-protocol.md#carried-open-blockers)) suggests `request-changes`.
+- Any carried open blocker (a confirmed P0 or P1 from an earlier review that settled `open` and no agreed finding repeats; [review-protocol.md](review-protocol.md#carried-open-blockers)) suggests `request-changes`.
 - Any agreed blocking finding suggests `request-changes`.
-- No agreed and no disputed finding suggests `approve`.
+- No agreed and no disputed finding suggests `approve`, unless a confirmed P0 or P1 prior was left out of the brief for length and so not checked (`ReviewState.unchecked()`): then `comment`.
 - Anything else suggests `comment`.
 
 ## The idempotency marker

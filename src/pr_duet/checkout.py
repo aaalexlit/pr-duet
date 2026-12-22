@@ -398,13 +398,16 @@ def _delta_checked(
         git(["merge-base", "--is-ancestor", since, head_sha], cwd=clone, env=env)
     except CheckoutError:
         return "", "since is not an ancestor of head (force-push or rebase)", None
-    paths = sorted(parse_new_side(patch).files)
+    # every path the PR diff names, a deleted file and a rename's old name too: a deletion since `since` is scope
+    paths = sorted(parse_new_side(patch).paths)
     if not paths:  # an empty pathspec would mean every path
         return "", "the PR diff has no paths to limit the delta to", None
     try:
         delta = git([*_DIFF_FLAGS, since, head_sha, "--", *(f":(literal){p}" for p in paths)], cwd=clone, env=env)
     except CheckoutError:
         return "", "the delta diff failed", None
+    if not delta.strip():  # an empty scope would review nothing: what changed is outside the PR's paths
+        return "", "nothing in the PR diff's paths changed since it", None
     return delta, None, since
 
 

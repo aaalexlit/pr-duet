@@ -28,7 +28,7 @@ NAME = {"claude": "Claude", "codex": "Codex"}
 BODY_LIMIT = 6000
 COMMENT_LIMIT = 1500  # characters of one existing PR comment
 COMMENTS_LIMIT = 15000  # characters of all of them together
-PRIOR_REPLIES = 3  # the last replies of a prior's thread the brief shows; older ones count as cut
+PRIOR_REPLIES = 3  # the replies of a prior's thread the brief shows: the first and the last ones; others count as cut
 # an HTML comment, or one left open to the end of the text: GitHub renders neither. `<!-->` and `<!--->` are whole
 # comments to GitHub's parser (cmark-gfm), so neither hides text up to a later `-->`
 _HTML_COMMENT = re.compile(r"<!---?>|<!--.*?(?:-->|\Z)", re.S)
@@ -402,8 +402,10 @@ def _prior_line(p: Prior) -> tuple[str, bool]:
     """The prior as one JSON line, and whether a body was cut (as `_comment_line`) or older replies left out."""
     thread = sorted(p.replies, key=lambda r: (r.created_at, r.id))
     any_cut = len(thread) > PRIOR_REPLIES
+    # the first reply is the answer to the finding, where a decline usually is: later replies must not push it out
+    shown = thread[:1] + thread[1 - PRIOR_REPLIES :] if any_cut else thread
     replies = []
-    for r in thread[-PRIOR_REPLIES:]:
+    for r in shown:
         body, hidden_cut = _sanitize(r.body)
         body = body.strip()
         cut = hidden_cut or len(body) > COMMENT_LIMIT
@@ -421,12 +423,20 @@ def _prior_line(p: Prior) -> tuple[str, bool]:
     return json.dumps(item, ensure_ascii=False), any_cut
 
 
+def _brief_order(p: Prior) -> tuple[bool, bool, int]:
+    """Confirmed P0 and P1 first, as they block until settled; then the unanswered; the newest first in each."""
+    blocker = p.confirmed and p.level in ("P0", "P1")
+    answered = bool(p.replies) or p.resolved is True
+    return (not blocker, answered, -p.comment_id)
+
+
 def _shown_lines(priors: list[Prior]) -> tuple[list[Prior], list[str], bool]:
+    """The priors the cap lets in, in brief order (`_brief_order`), so the cap leaves out old answered ones first."""
     shown: list[Prior] = []
     lines: list[str] = []
     size = 0
     any_cut = False
-    for p in priors:
+    for p in sorted(priors, key=_brief_order):
         line, cut = _prior_line(p)
         if size + len(line) > COMMENTS_LIMIT:
             continue  # a later, shorter prior may still fit
@@ -444,9 +454,10 @@ def shown_priors(priors: list[Prior]) -> list[Prior]:
 
 def _priors_section(ctx: BriefContext) -> str:
     """pr-duet's own earlier inline findings and the replies people with write access left under them, so a
-    finding the author declined is not raised again. One JSON line per prior, capped like the comments; past the
-    cap a prior is skipped, later ones still shown, and the count left out said so (even when none fits).
-    Each thread shows its last PRIOR_REPLIES replies. Empty without priors."""
+    finding the author declined is not raised again. One JSON line per prior in brief order (confirmed blockers,
+    then the unanswered, newest first), capped like the comments; past the cap a prior is skipped, later ones still
+    shown, and the count left out said so (even when none fits). Each thread shows PRIOR_REPLIES replies: its
+    first and its last ones. Empty without priors."""
     _, lines, any_cut = _shown_lines(ctx.priors)
     if not ctx.priors:
         return ""
@@ -490,9 +501,10 @@ def _delta_section(ctx: BriefContext) -> str:
         f"This is a follow-up review. The scope is what changed since `{ctx.delta_since}`: `.pr-duet/delta.patch`. "
         "`.pr-duet/diff.patch` (the whole PR) and the whole checkout are context, not scope.\n\n"
         "A new finding must anchor on a line `delta.patch` adds. A defect elsewhere that the delta caused (an "
-        "unchanged caller it broke) anchors on the delta line that caused it and says so in `evidence`. Pr-duet "
-        "drops a finding anchored outside the delta, except one whose `repeats` names an earlier finding that is "
-        "still open.\n\n"
+        "unchanged caller it broke) anchors on the delta line that caused it and says so in `evidence`. Where the "
+        "delta only removes lines (a check or an `await` taken out), anchor on the line just before or just after "
+        "the removal: those count as delta lines. Pr-duet drops a finding anchored outside the delta, except one "
+        "whose `repeats` names an earlier finding that is still open.\n\n"
     )
 
 

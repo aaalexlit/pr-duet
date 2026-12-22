@@ -69,6 +69,34 @@ def test_lines_break_on_newline_only():
 def test_pure_deletion_hunk_keeps_context_only(dm: DiffMap):
     assert dm.files["src/app/shrunk.py"] == {1, 2, 3}
     assert dm.added["src/app/shrunk.py"] == set()
+    assert dm.removed_at["src/app/shrunk.py"] == {1, 2}  # `import sys` sat between new lines 1 and 2
+
+
+def test_paths_name_deleted_files_and_old_rename_names(dm: DiffMap):
+    assert dm.paths == {
+        "src/app/retry.py",
+        "src/app/new.py",
+        "src/app/old.py",
+        "src/app/moved_from.py",
+        "src/app/moved_to.py",
+        "src/app/shrunk.py",
+    }
+
+
+def test_a_removed_line_in_a_deleted_file_is_not_a_header():
+    patch = "diff --git a/q.sql b/q.sql\ndeleted file mode 100644\n--- a/q.sql\n+++ /dev/null\n@@ -1,2 +0,0 @@\n--- x\n-select 1;\n"
+    assert parse_new_side(patch).paths == {"q.sql"}
+
+
+def test_removed_at_marks_pure_removals_only():
+    patch = (
+        "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
+        "@@ -1,5 +1,4 @@\n a\n-b\n c\n-d\n+D\n e\n"
+        "@@ -20,2 +19,1 @@\n y\n-z\n"
+    )
+    dm = parse_new_side(patch)
+    # b removed between new lines 1 and 2; d replaced by D (anchored on D, line 3); z removed at the end of the file
+    assert dm.removed_at == {"x.py": {1, 2, 19}} and dm.added["x.py"] == {3}
 
 
 def test_exact_single_and_multi_line_anchor(dm: DiffMap):
@@ -97,6 +125,18 @@ def test_unknown_or_empty_file_returns_none(dm: DiffMap):
 
 def test_empty_patch():
     assert parse_new_side("") == DiffMap({}, {})
+
+
+def test_intersect_added_anchors_a_pure_removal_on_its_neighbours():
+    pr = DiffMap(files={"a.py": set(range(1, 11))}, added={"a.py": set(range(1, 11))})
+    # the delta removed a null check between lines 4 and 5 of the PR's own code
+    delta = DiffMap(files={"a.py": {3, 4, 5, 6}}, added={"a.py": set()}, removed_at={"a.py": {4, 5}})
+    assert intersect_added(pr, delta) == {"a.py": {4, 5}}
+    # a removal of base code the PR already removed next to: the PR's own removal border counts too
+    pr = DiffMap(files={"a.py": {1, 2}}, added={"a.py": set()}, removed_at={"a.py": {1, 2}})
+    assert intersect_added(pr, delta) == {"a.py": set()}
+    pr = DiffMap(files={"a.py": {4, 5}}, added={"a.py": set()}, removed_at={"a.py": {4, 5}})
+    assert intersect_added(pr, delta) == {"a.py": {4, 5}}
 
 
 def test_intersect_added_keeps_only_pr_lines():

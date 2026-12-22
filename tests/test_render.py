@@ -450,6 +450,22 @@ def test_reraise_round_trips_through_priors_build():
         assert (priors["G6"].level, priors["G6"].claim) == ("P0", "Injection again.")
 
 
+def test_a_reraise_in_the_review_body_round_trips_through_priors_build():
+    from pr_duet.render import fold_comments
+
+    st = reraise_finding_state()
+    old = PRComment(kind="inline", id=5, author="me", body="> **P1.** old claim", created_at="t", path="a.py", line=3)
+    for style in ("facts", "full"):
+        unanchored = render_review(st, DiffMap(), RenderMeta(HEAD, 1), style=style)  # no line: in the body
+        assert unanchored.comments == [] and "Raised again" in unanchored.body
+        folded = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)  # GitHub refused the anchor
+        for body in (unanchored.body, folded.body + fold_comments(folded.comments)):
+            assert build([old], [], PR_URL)[0].reraised is False
+            assert build([old], [], PR_URL, [body])[0].reraised is True
+    quoted = "Evidence: Raised again after the author declined it: " + PR_URL + "#discussion_r5\nmore"
+    assert build([old], [], PR_URL, [quoted])[0].reraised is False
+
+
 def test_blocking_only_drops_p2_and_unconfirmed():
     st = build_state()  # C1 agreed P0, X1 merged, X2 agreed P1 (outside the diff), C2 disputed P2
     out = render_review(st, diffmap(), RenderMeta(HEAD, 4), blocking_only=True)
@@ -559,6 +575,35 @@ def test_a_carried_blocker_follows_the_finding_based_still_open_lines():
         f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9",
     ]
     assert "| P1 | 1 |" in out.body and "| P2 | 1 |" in out.body
+
+
+def test_a_disputed_repeat_keeps_the_carry_and_is_listed_once():
+    st = carried_state([finding("C1", start=4, end=4, claim="Old one.")])
+    st.findings["C1"].finding.repeats = "G9"
+    st.findings["C1"].status = "disputed"
+    assert [p.id for p in st.carried()] == ["G9"]
+    full = render_review(st, diffmap(), RenderMeta(HEAD, 1))
+    section = full.body.split("### Still open from earlier reviews\n\n", 1)[1].splitlines()
+    assert section[0] == f"- P1 Old one. \u2014 earlier: {PR_URL}#discussion_r9"
+    assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" not in full.body and "| P1 | 1 |" in full.body
+    blocking = render_review(st, diffmap(), RenderMeta(HEAD, 1), blocking_only=True)
+    assert f"- P1 old claim \u2014 earlier: {PR_URL}#discussion_r9" in blocking.body.splitlines()
+    assert "No blocking findings" not in blocking.body
+
+
+def test_an_unchecked_blocker_is_named_in_the_clean_and_the_full_review():
+    from pr_duet.protocol import PriorStatus
+
+    st = ReviewState(4, 0.5)
+    st.set_priors([mk_prior(9, "open"), mk_prior(8, "open")])
+    st.settle_priors({side: [PriorStatus("G8", "fixed", "r")] for side in ("claude", "codex")}, shown={"G8"})
+    st.end_round(1)
+    note = f"Not checked: 1 earlier P0 or P1 finding was left out of the reviewers' brief for length: {PR_URL}#discussion_r9"
+    clean = render_review(st, DiffMap(), RenderMeta(HEAD, 1)).body
+    assert clean.splitlines()[1].startswith("pr-duet found no issues") and note in clean.splitlines()
+    st.add_findings("claude", [finding("C1", severity="non-blocking")], 1)
+    st.findings["C1"].status, st.findings["C1"].awaiting = "agreed", "none"
+    assert note in render_review(st, diffmap(), RenderMeta(HEAD, 1)).body.splitlines()
 
 
 def _keys(comments):

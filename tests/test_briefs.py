@@ -97,6 +97,7 @@ def test_round1_brief_delta_section():
     since = "c" * 40
     text = round1_brief(ctx(delta_since=since))
     assert "## Delta review" in text and f"`{since}`" in text
+    assert "anchor on the line just before or just after the removal" in text
     assert "`.pr-duet/delta.patch`" in text and "outside the delta" in text
     assert text.index("## Delta review") < text.index("## Tools and limits")
 
@@ -597,9 +598,9 @@ def test_round1_brief_without_priors_has_no_section():
 
 def test_priors_are_capped_and_sanitized():
     big = _c("inline", 41, "y" * (COMMENT_LIMIT + 50) + " tail", author="dev", thread=40)
-    hidden = _prior(50, claim="Visible <!-- hidden --> claim")
+    hidden = _prior(50, claim="Visible <!-- hidden --> claim", level="P1")
     many = [_prior(100 + i, claim="c" * 300) for i in range(COMMENTS_LIMIT // 300 + 5)]
-    text = round1_brief(ctx(priors=[_prior(40, [big]), hidden, *many]))
+    text = round1_brief(ctx(priors=[_prior(40, [big], level="P1"), hidden, *many]))
     assert "hidden" not in text.split("## Earlier pr-duet findings", 1)[1]
     assert "[cut]" in text and "priors were left out" in text
 
@@ -617,15 +618,31 @@ def _priors_block(text: str) -> list[dict]:
     return [json.loads(line) for line in block.splitlines()]
 
 
-def test_a_long_first_thread_keeps_its_last_three_replies_and_later_priors():
+def test_a_long_thread_keeps_its_first_and_last_two_replies_and_other_priors():
     replies = [
         _c("inline", 300 + i, f"reply {i} " + "r" * 1400, author="dev", thread=30, created_at=f"2026-11-{10 + i}")
         for i in range(12)
     ]
     text = round1_brief(ctx(priors=[_prior(30, replies), _prior(40)]))
-    first, second = _priors_block(text)
-    assert [r["body"].split()[1] for r in first["replies"]] == ["9", "10", "11"]
-    assert second["id"] == "G40" and "left out for length" not in text
+    unanswered, long = _priors_block(text)
+    assert [r["body"].split()[1] for r in long["replies"]] == ["0", "10", "11"]  # a decline in reply 0 stays
+    assert unanswered["id"] == "G40" and "left out for length" not in text
+
+
+def test_the_cap_keeps_confirmed_blockers_and_new_priors_first(monkeypatch):
+    import pr_duet.briefs as briefs
+
+    reply = _c("inline", 9, "Fixed.", author="dev", thread=1)
+    old_answered, old_blocker, unconfirmed, new = (
+        _prior(1, [reply]),
+        _prior(2, level="P1"),
+        _prior(3, level="P1", confirmed=False),
+        _prior(4),
+    )
+    priors = [old_answered, old_blocker, unconfirmed, new]
+    assert [p.id for p in briefs.shown_priors(priors)] == ["G2", "G4", "G3", "G1"]
+    monkeypatch.setattr(briefs, "COMMENTS_LIMIT", len(briefs._prior_line(old_blocker)[0]) + 1)
+    assert [p.id for p in briefs.shown_priors(priors)] == ["G2"]
 
 
 def test_a_prior_that_does_not_fit_is_skipped_and_later_ones_still_shown(monkeypatch):
@@ -634,9 +651,9 @@ def test_a_prior_that_does_not_fit_is_skipped_and_later_ones_still_shown(monkeyp
     small, big, later = _prior(1), _prior(2, claim="c" * 1000), _prior(3)
     monkeypatch.setattr(briefs, "COMMENTS_LIMIT", len(briefs._prior_line(small)[0]) * 2)
     text = round1_brief(ctx(priors=[small, big, later]))
-    assert [p["id"] for p in _priors_block(text)] == ["G1", "G3"]
+    assert [p["id"] for p in _priors_block(text)] == ["G3", "G1"]  # newest first
     assert "1 priors were left out for length" in text
-    assert [p.id for p in briefs.shown_priors([small, big, later])] == ["G1", "G3"]
+    assert [p.id for p in briefs.shown_priors([small, big, later])] == ["G3", "G1"]
 
 
 def test_with_no_prior_fitting_the_section_still_states_the_rule_and_the_note(monkeypatch):
