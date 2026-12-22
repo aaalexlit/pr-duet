@@ -139,6 +139,25 @@ def test_intersect_added_anchors_a_pure_removal_on_its_neighbours():
     assert intersect_added(pr, delta) == {"a.py": {4, 5}}
 
 
+def test_intersect_added_puts_both_sides_of_a_removal_next_to_a_pr_line_in_scope():
+    from pr_duet.diff import Change
+
+    # base `def h` / `check` / `return`; the PR added `log` after `check`, then the delta removed `check`. The PR
+    # diff shows `-check +log` (a replacement: line 2 only); the delta, a pure removal between lines 1 and 2.
+    pr = DiffMap(files={"m.py": {1, 2, 3}}, added={"m.py": {2}})
+    delta = DiffMap(
+        files={"m.py": {1, 2, 3}},
+        added={"m.py": set()},
+        removed_at={"m.py": {1, 2}},
+        changes=[Change("m.py", frozenset({2}), frozenset({1, 2}), removal=True)],
+    )
+    assert intersect_added(pr, delta) == {"m.py": {1, 2}}
+    # a removal with no PR line beside it (a base merge) stays out
+    far = DiffMap(files={"m.py": {8, 9}}, added={"m.py": set()}, removed_at={"m.py": {8, 9}})
+    far.changes = [Change("m.py", frozenset({9}), frozenset({8, 9}), removal=True)]
+    assert intersect_added(pr, far) == {"m.py": set()}
+
+
 def test_intersect_added_keeps_only_pr_lines():
     pr = DiffMap(files={"a.py": {1, 2, 3}, "b.py": {1}}, added={"a.py": {2, 3}, "b.py": {1}})
     delta = DiffMap(files={"a.py": {3, 4}, "c.py": {1}}, added={"a.py": {3, 4}, "c.py": {1}})
@@ -157,7 +176,7 @@ def test_changes_hold_each_run_in_both_sides_line_numbers():
     )
     dm = parse_new_side(patch)
     assert dm.changes == [
-        Change("m.py", frozenset({11}), frozenset({10, 11})),
+        Change("m.py", frozenset({11}), frozenset({10, 11}), removal=True),
         Change("m.py", frozenset({21}), frozenset({20, 21})),
         Change("m.py", frozenset({30, 31}), frozenset({31})),
     ]

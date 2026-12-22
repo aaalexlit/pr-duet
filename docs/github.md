@@ -173,7 +173,7 @@ GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_sid
 
 `start_line` and `start_side` appear only for a multi-line comment. The run prints the review's `html_url` and records `event`, `style`, `url` and the comment count under `post` in `run.json`.
 
-If GitHub rejects the inline comments with HTTP 422, `run._post_with_fallback` posts once more with the comments folded into the body (`render.fold_comments`) and no inline comments, rather than lose the run. Only a 422 does this. The status comes from what `gh` printed (`GhError.status`), never from the error message, which holds the command line: `pulls/1422/reviews` contains `422`.
+If GitHub rejects the inline comments with HTTP 422, `run._post_with_fallback` posts once more with the comments folded into the body (`render.fold_comments`) and no inline comments, rather than lose the run. A hidden line before each folded comment lets the next run take it as a prior ([review-protocol.md](review-protocol.md#earlier-pr-duet-findings)). Only a 422 does this. The status comes from what `gh` printed (`GhError.status`), never from the error message, which holds the command line: `pulls/1422/reviews` contains `422`.
 
 Before anything is printed or posted, the rendered review is scanned for secrets. See [rendering.md](rendering.md) and [guards.md](guards.md).
 

@@ -17,6 +17,7 @@ class Change:
     old: frozenset[int]
     # the new-side lines it adds; for a pure removal, the new-side lines on either side of it (`removed_at`)
     new: frozenset[int]
+    removal: bool = False  # a pure removal: lines removed with none added in their place
 
 
 @dataclass
@@ -35,11 +36,17 @@ def intersect_added(pr: DiffMap, delta: DiffMap) -> dict[str, set[int]]:
     """The delta lines: per file of the PR diff, the new-side lines both diffs change. A line only the delta adds came
     in with a base merge, so it is not the PR's and not in scope; a file only the delta touches is not the PR's.
     A pure removal adds no line, so the lines on either side of it (`DiffMap.removed_at`) count as changed: a
-    finding a removed check or `await` caused anchors there."""
-    return {
+    finding a removed check or `await` caused anchors there. The brief allows either side, so a removal the delta
+    makes next to a line the PR diff changes puts both sides in scope: the PR diff may show it as part of a
+    replacement, with only one of them a PR line."""
+    out = {
         f: (lines | pr.removed_at.get(f, set())) & (delta.added.get(f, set()) | delta.removed_at.get(f, set()))
         for f, lines in pr.added.items()
     }
+    for c in delta.changes:
+        if c.removal and c.path in out and c.new & (pr.added[c.path] | pr.removed_at.get(c.path, set())):
+            out[c.path] |= c.new
+    return out
 
 
 @dataclass(frozen=True)
@@ -99,13 +106,13 @@ def parse_new_side(patch: str) -> DiffMap:
         one after it when there is one; a pure addition gets the old-side lines around it the same way."""
         nonlocal run_old, run_new
         if (run_old or run_new) and current is not None:
-            old, new = set(run_old), set(run_new)
-            if not new:
+            old, new, removal = set(run_old), set(run_new), not run_new
+            if removal:
                 new = {n for n in ({new_line - 1, new_line} if after else {new_line - 1}) if n >= 1}
                 dm.removed_at.setdefault(current, set()).update(new)
             elif not old:
                 old = {n for n in ({old_line - 1, old_line} if after else {old_line - 1}) if n >= 1}
-            dm.changes.append(Change(current, frozenset(old), frozenset(new)))
+            dm.changes.append(Change(current, frozenset(old), frozenset(new), removal))
         run_old, run_new = set(), set()
 
     # git and GitHub count lines by "\n" only; str.splitlines would also break on \x0c, \x0b, \x1c-\x1e, \x85

@@ -34,7 +34,7 @@ from pr_duet.config import AIRGAP_ALLOWED_TOOLS, AIRGAP_DISALLOWED_TOOLS, STYLES
 from pr_duet.diff import parse_new_side
 from pr_duet.hook import CLAUDE_CHILD_AGENT_TOOLS, codex_config, mcp_allowed
 from pr_duet.hook import settings as hook_settings
-from pr_duet.priors import Prior
+from pr_duet.priors import Prior, unread_folds
 from pr_duet.priors import build as build_priors
 from pr_duet.priors import record as prior_record
 from pr_duet.protocol import (
@@ -483,11 +483,14 @@ def _existing_comments(
     own_ids = {c.id for c in own_inline}
     replies = [c for c in kept if c.kind == "inline" and c.thread in own_ids and c.id not in own_ids]
     kept = [c for c in kept if not (c.kind == "inline" and c.thread in own_ids)]
-    own_bodies = [c.body for c in marked_all if c.kind == "review" and trusted(c)]  # re-raises posted in a body
+    # pr-duet's own review bodies, oldest first (forge.pr_comments): the re-raises and the comments folded in there,
+    # and how each review settled the priors its findings repeated
+    own_bodies = [c for c in marked_all if c.kind == "review" and trusted(c)]
     priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}", own_bodies)
     withheld = sum(c.author in unchecked for c in others)
-    # a marked comment whose author's check failed may be one of pr-duet's earlier findings, now left out
-    priors_unread = any(c.author in unchecked for c in marked_all)
+    # a marked comment whose author's check failed may be one of pr-duet's earlier findings, now left out; so may a
+    # blocker an older pr-duet folded into a review body without the lines that make it a prior
+    priors_unread = any(c.author in unchecked for c in marked_all) or any(unread_folds(c.body) for c in own_bodies)
     if priors_unread:
         _say(err, "could not check the authors of some earlier pr-duet comments; their findings were not checked")
     no_write = sorted({c.author for c in others + marked_all if not trusted(c)} - set(unchecked))

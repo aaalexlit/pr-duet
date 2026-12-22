@@ -769,6 +769,44 @@ def test_prepare_since_with_a_pr_line_rewritten_keeps_the_delta(tmp_path: Path):
     remove_worktree(repo, wt)
 
 
+def test_prepare_since_with_a_revert_next_to_a_kept_edit_falls_back(tmp_path: Path):
+    # at since the PR changed lines 2 and 3; the next commit puts line 2 back to base and changes line 3 again. Git
+    # puts both in one run, and line 3 is still a PR line, but line 2 is in neither patch: a finding on what its
+    # revert took away would be outside the delta.
+    base_text = "".join(f"line {i}\n" for i in range(1, 11))
+    repo, base = _repo(tmp_path, {"w.py": base_text})
+    lines = base_text.splitlines(keepends=True)
+    since = _commit_on(repo, "", {"w.py": "".join(lines[:1] + ["decode(p)\n", "timeout=5\n"] + lines[3:])})
+    head = _commit_on(repo, "", {"w.py": "".join(lines[:2] + ["timeout=9\n"] + lines[3:])})
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    _assert_full(co, wt, "a change the PR made is back to its base version since it")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_with_a_file_emptied_falls_back(tmp_path: Path):
+    # the PR added lib.py and a caller; the next commit empties lib.py. The removal leaves no line to anchor on.
+    repo, base = _repo(tmp_path, {"app.py": "x = 1\n"})
+    since = _commit_on(repo, "", {"lib.py": "def f():\n    return 1\n", "app.py": "from lib import f\nx = f()\n"})
+    head = _commit_on(repo, "", {"lib.py": ""})
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    _assert_full(co, wt, "a file lost all its lines since it")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_puts_both_sides_of_a_removal_next_to_a_pr_line_in_scope(tmp_path: Path):
+    # base `def h` / `check` / `return`; the PR adds `log` after `check`, then removes `check`. The PR diff shows a
+    # replacement on line 2 only; a finding anchored on line 1, just before the removal, must still be in scope.
+    repo, base = _repo(tmp_path, {"m.py": "def h(req):\n    check(req)\n    return go()\n"})
+    since = _commit_on(repo, "", {"m.py": "def h(req):\n    check(req)\n    log(req)\n    return go()\n"})
+    head = _commit_on(repo, "", {"m.py": "def h(req):\n    log(req)\n    return go()\n"})
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    assert co.scope == {"mode": "delta", "since": since} and co.delta_lines == {"m.py": {1, 2}}
+    remove_worktree(repo, wt)
+
+
 def test_prepare_since_anchors_a_removal_on_its_neighbours(remote_and_clone, tmp_path: Path):
     bare, clone, base, head = remote_and_clone
     run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)

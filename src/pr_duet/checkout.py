@@ -411,14 +411,16 @@ def _mode_changed(clone: Path, spec: list[str], env: dict | None) -> set[str]:
 
 
 def _reverts(pr: DiffMap, at_since: DiffMap, delta: DiffMap) -> bool:
-    """Whether a run of delta lines undoes a change the PR had at `since` and leaves no PR change in its place: it
-    removes or replaces lines the PR had added (or adds lines back where the PR had removed some), and none of its
-    new-side lines is a line the PR diff changes now. A base merge touches no line of the PR's own, and a fix that
-    rewrites a PR line leaves a PR line, so neither counts."""
+    """Whether a run of delta lines undoes a change the PR had at `since`, in whole or in part: it removes or
+    replaces lines the PR had added (or adds lines back where the PR had removed some), and a line it adds is not a
+    line the PR diff changes now, so that part is back to its base version. Git puts an edit next to the revert in
+    the same run, so one PR line left in the run does not cover the rest. A pure removal adds no line: it counts
+    when neither line beside it is a PR line now (intersect_added puts both in scope when one is). A base merge
+    touches no line of the PR's own, and a fix that rewrites a PR line leaves a PR line, so neither counts."""
     for c in delta.changes:
         had = at_since.added.get(c.path, set()) | at_since.removed_at.get(c.path, set())
         now = pr.added.get(c.path, set()) | pr.removed_at.get(c.path, set())
-        if c.old & had and not c.new & now:
+        if c.old & had and not (c.new & now if c.removal else c.new <= now):
             return True
     return False
 
@@ -462,6 +464,10 @@ def _delta_checked(
     dm = parse_new_side(delta)
     if dm.paths - set(dm.files):
         return "", "a file was deleted or renamed since it", None
+    # A removal that leaves no line on either side (a file emptied) is like a deleted file: what it took away can
+    # break a caller, and no delta line is left to anchor that finding on.
+    if any(not c.new for c in dm.changes):
+        return "", "a file lost all its lines since it, with none left to anchor on", None
     # A mode or binary change has no line either: a finding that a script no longer runs would be outside the delta.
     changed = _changed_paths(clone, [since, head_sha, "--", *pathspec], env)
     if changed - set(dm.files) or _mode_changed(clone, [since, head_sha, "--", *pathspec], env):

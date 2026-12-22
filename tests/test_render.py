@@ -717,3 +717,130 @@ def test_followups_and_blocking_only_are_exclusive():
 
     with pytest.raises(ValueError):
         render_review(build_state(), diffmap(), RenderMeta(HEAD, 4), blocking_only=True, followups=True)
+
+
+def test_a_pre_existing_p0_reraise_links_its_prior_and_round_trips():
+    st = ReviewState(4, 0.5)
+    st.set_priors([mk_prior(5, "declined")])
+    f = finding("C1", axis="security", claim="Injection again.", origin="pre-existing")
+    f.repeats = "G5"
+    st.add_findings("claude", [f], 1)
+    st.findings["C1"].status, st.findings["C1"].awaiting = "agreed", "none"
+    st.end_round(1)
+    old = PRComment(kind="inline", id=5, author="me", body="> **P1.** old claim", created_at="t", path="a.py", line=3)
+    for style in ("facts", "full"):
+        out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)
+        assert "### Pre-existing issues" in out.body and out.comments == []
+        assert f"Raised again after the author declined it: {PR_URL}#discussion_r5" in out.body
+        assert build([old], [], PR_URL, [out.body])[0].reraised is True
+
+
+def _review(rid: int, body: str) -> PRComment:
+    return PRComment(kind="review", id=rid, author="me", body=body, created_at=f"t{rid}")
+
+
+def _rerun(own: PRComment, reviews: list[PRComment], findings=()) -> ReviewState:
+    """The next run: G<own.id> built back from GitHub, left open by both reviewers, with `findings` agreed."""
+    from pr_duet.protocol import PriorStatus
+
+    st = ReviewState(4, 0.5)
+    st.set_priors(build([own], [], PR_URL, reviews))
+    st.settle_priors({side: [PriorStatus(f"G{own.id}", "open", "r")] for side in ("claude", "codex")})
+    st.add_findings("claude", list(findings), 1)
+    for fs in st.findings.values():
+        fs.status, fs.awaiting = "agreed", "none"
+    st.end_round(1)
+    return st
+
+
+def _repeat(**kw) -> Finding:
+    f = finding("C1", **kw)
+    f.repeats = "G9"
+    return f
+
+
+def test_a_blocker_confirmed_by_a_repeat_still_blocks_in_the_review_after():
+    from pr_duet.run import suggest_event
+
+    # review 1 posted G9 unconfirmed; review 2 agreed on a repeat of it, listed as still open with no comment
+    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1, unconfirmed.** old", created_at="t", path="a.py")
+    second = _rerun(g9, [], [_repeat()])
+    assert suggest_event(second) == "request-changes"
+    for style in ("full", "facts"):
+        for b in (False, True):
+            body = render_review(second, diffmap(), RenderMeta(HEAD, 1), style=style, blocking_only=b).body
+            assert "<!-- pr-duet:settled G9 level=P1 confirmed=yes -->" in body.splitlines()
+            # review 3: neither reviewer repeats it, and it still blocks
+            third = _rerun(g9, [_review(1, body)])
+            assert [p.id for p in third.carried()] == ["G9"] and suggest_event(third) == "request-changes"
+    assert _rerun(g9, []).carried() == []  # without review 2's line, G9 reads as unconfirmed
+
+
+def test_a_blocker_agreed_down_by_a_repeat_stops_blocking_in_the_review_after():
+    from pr_duet.run import suggest_event
+
+    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1.** old", created_at="t", path="a.py")
+    assert [p.id for p in _rerun(g9, []).carried()] == ["G9"]
+    for repeat, line in (
+        (_repeat(severity="non-blocking"), "<!-- pr-duet:settled G9 level=P2 confirmed=yes -->"),
+        (_repeat(origin="pre-existing"), "<!-- pr-duet:settled G9 level=P1 confirmed=no -->"),
+    ):
+        second = _rerun(g9, [], [repeat])
+        for b in (False, True):
+            body = render_review(second, diffmap(), RenderMeta(HEAD, 1), blocking_only=b).body
+            assert line in body.splitlines()
+            third = _rerun(g9, [_review(1, body)])
+            assert third.carried() == [] and suggest_event(third) == "approve"
+    # the newest review's line wins
+    up = _review(2, "<!-- pr-duet head=x -->\n<!-- pr-duet:settled G9 level=P1 confirmed=yes -->")
+    down = _review(1, "<!-- pr-duet head=x -->\n<!-- pr-duet:settled G9 level=P2 confirmed=yes -->")
+    assert [p.id for p in _rerun(g9, [down, up]).carried()] == ["G9"]
+    assert _rerun(g9, [up, down]).carried() == []
+
+
+def test_a_disputed_repeat_of_a_blocker_leaves_it_blocking_in_the_review_after():
+    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1.** old", created_at="t", path="a.py")
+    second = _rerun(g9, [], [_repeat(severity="non-blocking")])
+    second.findings["C1"].status = "disputed"
+    body = render_review(second, diffmap(), RenderMeta(HEAD, 1)).body
+    assert "<!-- pr-duet:settled G9 level=P1 confirmed=yes -->" in body.splitlines()
+    assert [p.id for p in _rerun(g9, [_review(1, body)]).carried()] == ["G9"]
+
+
+def test_a_folded_comment_comes_back_as_a_prior():
+    from pr_duet.render import fold_comments
+    from pr_duet.run import suggest_event
+
+    st = agreed_state([finding("C1", claim="Breaks the caller.")])
+    for style in ("full", "facts"):
+        out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)
+        body = out.body + fold_comments(out.comments)  # GitHub refused the anchor (run._post_with_fallback)
+        (p,) = build([], [], PR_URL, [_review(44, body)])
+        assert (p.id, p.path, p.line, p.level, p.confirmed) == ("G44-1", "a.py", 3, "P1", True)
+        assert p.claim == "Breaks the caller." and p.url == f"{PR_URL}#pullrequestreview-44"
+        assert build([], [], PR_URL, [body]) == []  # a bare body has no review id to name it by
+        # the next run: left open by both reviewers and repeated by none, it still blocks
+        from pr_duet.protocol import PriorStatus
+
+        nxt = ReviewState(4, 0.5)
+        nxt.set_priors([p])
+        nxt.settle_priors({side: [PriorStatus("G44-1", "open", "r")] for side in ("claude", "codex")})
+        nxt.end_round(1)
+        assert suggest_event(nxt) == "request-changes"
+
+
+def test_a_folded_path_cannot_end_the_hidden_line():
+    from pr_duet.render import fold_comments
+
+    body = "<!-- pr-duet head=x -->" + fold_comments([{"path": "a-->b.py", "line": 2, "body": "> **P1.** x"}])
+    assert 'a-->b.py"' not in body
+    assert [(p.path, p.line) for p in build([], [], PR_URL, [_review(3, body)])] == [("a-->b.py", 2)]
+
+
+def test_an_older_fold_with_a_blocker_marks_the_priors_unread():
+    from pr_duet.priors import unread_folds
+
+    legacy = "<!-- pr-duet head=x -->\n\n### Comments GitHub could not anchor to the diff\n\n`a.py:3`\n\n> **P1.** x\n"
+    assert unread_folds(legacy)
+    assert not unread_folds(legacy.replace("**P1.**", "**P2.**"))
+    assert not unread_folds("<!-- pr-duet head=x -->\n> **P1.** x\n")

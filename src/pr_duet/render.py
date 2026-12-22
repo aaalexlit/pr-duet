@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 
 from pr_duet.diff import DiffMap, anchor
 from pr_duet.forge import marker
-from pr_duet.priors import RERAISE, Prior
+from pr_duet.priors import FOLD_HEADING, FOLDED, RERAISE, Prior
 from pr_duet.state import LEVEL_ORDER, FindingState, ReviewState
 
 ALERT = {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
@@ -250,8 +251,36 @@ def _body_sections(
     if pre_existing:
         lines += ["", "### Pre-existing issues", "", PRE_EXISTING_NOTE, ""]
         for fs in pre_existing:
-            lines += [render_comment(fs, style=style), ""]
+            # a permitted P0 re-raise links its prior here too, or the next run would not know it was raised again
+            lines += [render_comment(fs, style=style, reraise_url=_reraise_url(state, fs)), ""]
     return lines
+
+
+def settled_lines(state: ReviewState) -> list[str]:
+    """Hidden lines, one per open prior a posted finding repeats, saying how this review settled it. The repeat
+    gets no inline comment of its own (it is listed as still open, held back as a follow-up, or pre-existing), so
+    without them the next run would read the prior's level and confirmation from its first comment alone: a P1
+    first posted unconfirmed and confirmed by a later review would stop blocking, and one the reviewers agreed down
+    to P2 or pre-existing would block again. A disputed repeat of a confirmed blocker leaves the blocker standing.
+    priors.build reads them back (priors.SETTLED)."""
+    blockers = {p.id: p for p in state.carried()}
+    settled: dict[str, tuple[str, bool]] = {}
+    for fs in state.posted():
+        p = state.priors.get(fs.finding.repeats or "")
+        if p is None or p.status != "open":
+            continue
+        blocker = blockers.get(p.id)
+        if blocker is not None:
+            level, confirmed = _shown_level(fs, blocker), True
+        else:  # a pre-existing defect does not count against the PR: no longer a confirmed blocker of it
+            level, confirmed = fs.level, fs.status == "agreed" and not fs.pre_existing
+        rank = (confirmed, -LEVEL_ORDER[level])
+        if p.id not in settled or rank > (settled[p.id][1], -LEVEL_ORDER[settled[p.id][0]]):
+            settled[p.id] = (level, confirmed)
+    return [
+        f"<!-- pr-duet:settled {pid} level={level} confirmed={'yes' if confirmed else 'no'} -->"
+        for pid, (level, confirmed) in settled.items()
+    ]
 
 
 def _render_followups(
@@ -286,6 +315,7 @@ def render_review(
     if blocking_only and followups:
         raise ValueError("blocking_only and followups are exclusive")
     posted = state.posted()
+    settled = "".join(f"\n{line}" for line in settled_lines(state))
     # earlier confirmed blockers still open: they block in every variant. One a listed introduced finding repeats
     # (a disputed repeat) is listed by that finding, not twice, at the blocker's level or higher.
     blockers = {p.id: p for p in state.carried()}
@@ -303,9 +333,8 @@ def render_review(
     head_marker = marker(meta.head, meta.rounds, n_agreed, n_disputed)
     if not posted and not carried:
         unchecked = _unchecked_note(state)
-        return Rendered(
-            f"{head_marker}\n{_clean_note(state, meta, omitted)}\n" + (f"\n{unchecked}\n" if unchecked else "")
-        )
+        body = f"{head_marker}\n{_clean_note(state, meta, omitted)}\n" + (f"\n{unchecked}\n" if unchecked else "")
+        return Rendered(body + (f"{settled}\n" if settled else ""))
     counts = state.counts()
     introduced = [fs for fs in posted if not fs.pre_existing]
     pre_existing = [fs for fs in posted if fs.pre_existing]
@@ -353,12 +382,15 @@ def render_review(
         lines += ["", _not_posted(omitted)]
     lines += _body_sections(state, style, still_open, carried, in_body, pre_existing)
     ids = [fs.finding.id for fs in in_body + pre_existing]
-    return Rendered("\n".join(lines).rstrip() + "\n", comments, ids)
+    return Rendered("\n".join(lines).rstrip() + "\n" + (f"{settled}\n" if settled else ""), comments, ids)
 
 
 def fold_comments(comments: list[dict]) -> str:
-    """The inline comments as a body section, for a review GitHub would not anchor (422 on a comment line)."""
-    lines = ["", "### Comments GitHub could not anchor to the diff", ""]
+    """The inline comments as a body section, for a review GitHub would not anchor (422 on a comment line). A hidden
+    line before each gives its path and line, so the next run takes it as a prior like an inline comment
+    (priors.build); `<` and `>` are escaped so a path cannot end the HTML comment."""
+    lines = ["", FOLD_HEADING, ""]
     for c in comments:
-        lines += [f"`{c['path']}:{c['line']}`", "", c["body"], ""]
+        where = json.dumps({"path": c["path"], "line": c["line"]}).replace("<", "\\u003c").replace(">", "\\u003e")
+        lines += [f"{FOLDED}{where} -->", f"`{c['path']}:{c['line']}`", "", c["body"], ""]
     return "\n".join(lines)

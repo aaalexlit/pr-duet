@@ -258,3 +258,11 @@ def test_parse_cross_validates_new_finding_repeats():
     item["repeats"] = "C1"
     with pytest.raises(DocError, match="repeats"):
         parse_cross(raw, "codex", {"C1", "C2"}, {"X2"}, prior_ids=frozenset({"G7"}))
+
+
+def test_repeats_takes_a_folded_prior_id(fixtures: Path):
+    raw = v2_raw(fixtures)
+    raw["priors"] = [{"id": "G44-1", "status": "open", "reason": "r"}]
+    raw["findings"][0]["repeats"] = "G44-1"
+    doc = parse_findings(raw, "claude", prior_ids=frozenset({"G44-1"}))
+    assert doc.findings[0].repeats == "G44-1" and doc.priors[0].id == "G44-1"
