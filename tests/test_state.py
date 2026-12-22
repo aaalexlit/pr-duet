@@ -692,3 +692,30 @@ def test_a_finding_merged_into_a_p0_repeat_of_a_declined_prior_posts_the_p0_once
             st.apply_cross(side, doc, 2)
         assert [(fs.finding.id, fs.level, fs.status) for fs in st.posted()] == [("X1", "P0", "agreed")]
         assert st.findings["C1"].merged_into == "X1"
+
+
+@pytest.mark.parametrize("claude_first", [True, False])
+@pytest.mark.parametrize("reciprocal", [True, False])
+def test_two_p0_repeats_of_one_declined_prior_are_posted_once(claude_first, reciprocal):
+    st = with_priors(prior("G1"))
+    st.settle_priors({"claude": [ps("G1", "declined")]})
+    st.add_findings("claude", [finding("C1", axis="security", repeats="G1")], 1)
+    st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    st.end_round(1)
+    back = verdict("C1", "duplicate_of", duplicate_of="X1") if reciprocal else verdict("C1", "confirm")
+    docs = [("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")])), ("codex", cross([back]))]
+    for side, doc in docs if claude_first else reversed(docs):
+        st.apply_cross(side, doc, 2)
+    [fs] = st.posted()
+    assert (fs.level, fs.status, fs.repeated, fs.found_by_both) == ("P0", "agreed", {"G1"}, True)
+
+
+@pytest.mark.parametrize("status", ["pending", "withdrawn", "disputed"])
+def test_a_p0_repeat_is_not_merged_into_a_contested_or_closed_one(status):
+    st = with_priors(prior("G1"))
+    st.settle_priors({"claude": [ps("G1", "declined")]})
+    st.add_findings("claude", [finding("C1", axis="security", repeats="G1")], 1)
+    st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    st.findings["C1"].status = status
+    st.apply_cross("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")]), 3)
+    assert [fs.finding.id for fs in st.posted()] == ["X1"]

@@ -1,3 +1,5 @@
+import pytest
+
 from pr_duet.diff import DiffMap
 from pr_duet.forge import PRComment
 from pr_duet.priors import Prior, build
@@ -641,6 +643,83 @@ def test_a_disputed_repeat_of_an_unconfirmed_prior_is_labelled():
     assert f"- P1, disputed `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9" in full.splitlines()
     facts = render_review(st, diffmap(), RenderMeta(HEAD, 1), "facts").body
     assert f"- P1, unconfirmed `a.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9" in facts.splitlines()
+
+
+def confirmed_repeat_state(level="P1", confirmed=False, **kw) -> ReviewState:
+    """C1, an agreed P1 repeating G9, an open prior whose own comment has the given level and confirmation."""
+    from pr_duet.protocol import PriorStatus
+
+    st = ReviewState(4, 0.5)
+    p = mk_prior(9, "open", line=4)
+    p.level, p.confirmed = level, confirmed
+    st.set_priors([p])
+    st.settle_priors({side: [PriorStatus("G9", "open", "r")] for side in ("claude", "codex")})
+    st.add_findings("claude", [finding("C1", start=4, end=4, claim="Old one.", **kw)], 1)
+    st.findings["C1"].finding.repeats = "G9"
+    st.findings["C1"].status, st.findings["C1"].awaiting = "agreed", "none"
+    st.end_round(1)
+    return st
+
+
+@pytest.mark.parametrize("style", ["full", "facts"])
+@pytest.mark.parametrize("level, confirmed", [("P1", False), ("P2", True)])
+def test_a_newly_confirmed_blocker_still_blocks_the_next_run(style, level, confirmed):
+    from pr_duet.protocol import PriorStatus
+    from pr_duet.run import suggest_event
+
+    st = confirmed_repeat_state(level, confirmed)
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style)
+    assert len(out.comments) == 1 and f"{PR_URL}#discussion_r9" in out.comments[0]["body"]
+    assert "### Still open from earlier reviews" not in out.body and "| P1 | 1 |" in out.body
+    assert out.body.count("Old one.") == 1  # in the list only
+    only = render_review(st, diffmap(), RenderMeta(HEAD, 1), style, blocking_only=True)
+    assert only.comments == out.comments
+    ups = render_review(st, diffmap(), RenderMeta(HEAD, 1), style, followups=True)
+    assert ups.comments == [] and "No follow-ups" in ups.body
+
+    # the next run reads both comments back; neither reviewer repeats the defect
+    head = "**P1, unconfirmed.**" if level == "P1" else "**P2.**"
+    old = PRComment(kind="inline", id=9, author="me", body=f"> {head} old", created_at="t", path="a.py", line=4)
+    body = out.comments[0]["body"]
+    new = PRComment(kind="inline", id=20, author="me", body=body, created_at="t", path="a.py", line=4)
+    nxt = ReviewState(4, 0.5)
+    nxt.set_priors(build([old, new], [], PR_URL))
+    nxt.settle_priors({side: [PriorStatus(i, "open", "r") for i in ("G9", "G20")] for side in ("claude", "codex")})
+    nxt.end_round(1)
+    assert [(p.id, p.level, p.claim) for p in nxt.carried()] == [("G20", "P1", "Old one.")]
+    assert suggest_event(nxt) == "request-changes"
+    listed = render_review(nxt, diffmap(), RenderMeta(HEAD, 1), style).body
+    assert "| P1 | 1 |" in listed and "discussion_r20" in listed and "discussion_r9" not in listed
+
+    # a repeat of the confirmed comment is not commented on again
+    nxt.add_findings("claude", [finding("C1", start=4, end=4, claim="Old one.")], 1)
+    nxt.findings["C1"].finding.repeats = "G20"
+    nxt.findings["C1"].status, nxt.findings["C1"].awaiting = "agreed", "none"
+    again = render_review(nxt, diffmap(), RenderMeta(HEAD, 1), style)
+    assert again.comments == [] and "discussion_r20" in again.body and "| P1 | 1 |" in again.body
+
+
+def test_a_repeat_stays_in_the_body_when_a_prior_it_repeats_records_the_blocker():
+    st = confirmed_repeat_state()
+    st.priors["G7"] = mk_prior(7, "open", line=4)  # a confirmed P1, from a duplicate merged into C1
+    st.findings["C1"].repeats_also = ["G7"]
+    out = render_review(st, diffmap(), RenderMeta(HEAD, 1))
+    assert out.comments == [] and "### Still open from earlier reviews" in out.body
+
+
+def test_a_newly_confirmed_blocker_without_a_line_stays_in_the_still_open_list():
+    out = render_review(confirmed_repeat_state(file="gone.py"), diffmap(), RenderMeta(HEAD, 1))
+    assert out.comments == [] and out.in_body == []
+    assert f"- P1 `gone.py:4` Old one. \u2014 earlier: {PR_URL}#discussion_r9" in out.body.splitlines()
+
+
+def test_a_pre_existing_p0_reraise_keeps_its_link():
+    st = reraise_finding_state()
+    st.findings["C1"].finding.origin = "pre-existing"
+    line = f"Raised again after the author declined it: {PR_URL}#discussion_r5"
+    for style in ("facts", "full"):
+        out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)
+        assert line in out.body.split("### Pre-existing issues", 1)[1].splitlines()
 
 
 def test_unread_priors_are_named_in_the_clean_review():

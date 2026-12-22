@@ -288,7 +288,7 @@ class ReviewState:
                     f"into it (reciprocal duplicates); recorded as confirm"
                 )
                 kind, found_by_both = "confirm", True
-            elif self._declined(fs.finding.repeats) is not None:
+            elif self._declined(fs.finding.repeats) is not None and not self._keeps_reraise(fs, self.findings[root]):
                 # Only a P0 may repeat a declined prior, and it is posted with a link to it. Merged away, the P0 and
                 # the link would be lost, or the link would hold back a survivor that never repeated the prior.
                 self.log.append(
@@ -331,6 +331,15 @@ class ReviewState:
                 self.log.append(
                     f"round {round_no}: {v.id} merged into {survivor.finding.id}, which is {survivor.status}"
                 )
+
+    @staticmethod
+    def _keeps_reraise(fs: FindingState, survivor: FindingState) -> bool:
+        """The survivor is itself a live P0 repeat of the same declined prior: merging `fs` into it loses nothing."""
+        return (
+            survivor.finding.repeats == fs.finding.repeats
+            and survivor.level == "P0"
+            and survivor.status in ("open", "agreed")
+        )
 
     def _merge_root(self, fid: str) -> str:
         seen: set[str] = set()

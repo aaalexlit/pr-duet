@@ -142,6 +142,14 @@ def _still_open(state: ReviewState, fs: FindingState) -> str:
     return p.url if p is not None and p.status == "open" and not fs.pre_existing else ""
 
 
+def _newly_blocking(state: ReviewState, fs: FindingState) -> bool:
+    """A blocking repeat whose open priors do not record a confirmed blocker. The next run knows an earlier finding
+    only by its inline comment, so this one needs a comment of its own to go on blocking (ReviewState.carried)."""
+    priors = [state.priors[pid] for pid in fs.repeated if pid in state.priors]
+    recorded = any(p.status == "open" and p.confirmed and p.level in ("P0", "P1") for p in priors)
+    return _blocking(fs) and not recorded
+
+
 def _not_posted(omitted: int) -> str:
     return f"{omitted} non-blocking {'suggestion was' if omitted == 1 else 'suggestions were'} not posted."
 
@@ -207,14 +215,15 @@ def _place(
     still_open: list[tuple[FindingState, str]] = []
     for fs in introduced:
         url = _still_open(state, fs)
-        if url:  # already raised and unanswered: listed once in the body, not commented on again
-            still_open.append((fs, url))
-            continue
         a = anchor(dm, fs.finding.file, fs.finding.line_start, fs.finding.line_end)
+        if url and (a is None or not _newly_blocking(state, fs)):
+            still_open.append((fs, url))  # already raised and unanswered: listed in the body, not commented on again
+            continue
         if a is None:
             in_body.append(fs)
             continue
-        body = render_comment(fs, a.note, style, _reraise_url(state, fs))
+        notes = [a.note, f"raised earlier in {url} and still open" if url else ""]
+        body = render_comment(fs, "; ".join(n for n in notes if n), style, _reraise_url(state, fs))
         comment = {"path": a.path, "line": a.line, "side": "RIGHT", "body": body}
         if a.start_line is not None:
             comment["start_line"] = a.start_line
@@ -261,7 +270,7 @@ def _body_sections(
     if pre_existing:
         lines += ["", "### Pre-existing issues", "", PRE_EXISTING_NOTE, ""]
         for fs in pre_existing:
-            lines += [render_comment(fs, style=style), ""]
+            lines += [render_comment(fs, style=style, reraise_url=_reraise_url(state, fs)), ""]
     return lines
 
 
