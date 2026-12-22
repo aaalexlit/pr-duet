@@ -1,6 +1,6 @@
 from pr_duet.diff import DiffMap
 from pr_duet.forge import PRComment
-from pr_duet.priors import FOLDED, Prior, build
+from pr_duet.priors import FOLD_HEADING, FOLDED, OUTSIDE_HEADING, TRAILER, Prior, build
 from pr_duet.protocol import CrossDoc, Finding, Response, Verdict
 from pr_duet.render import ALERT, Rendered, RenderMeta, render_comment, render_review
 from pr_duet.state import ReviewState
@@ -794,8 +794,8 @@ def test_a_blocker_agreed_down_by_a_repeat_stops_blocking_in_the_review_after():
             third = _rerun(g9, [_review(1, body)])
             assert third.carried() == [] and suggest_event(third) == "approve"
     # the newest review's line wins
-    up = _review(2, "<!-- pr-duet head=x -->\n<!-- pr-duet:settled G9 level=P1 confirmed=yes -->")
-    down = _review(1, "<!-- pr-duet head=x -->\n<!-- pr-duet:settled G9 level=P2 confirmed=yes -->")
+    up = _review(2, f"<!-- pr-duet head=x -->\n{TRAILER}\n<!-- pr-duet:settled G9 level=P1 confirmed=yes -->")
+    down = _review(1, f"<!-- pr-duet head=x -->\n{TRAILER}\n<!-- pr-duet:settled G9 level=P2 confirmed=yes -->")
     assert [p.id for p in _rerun(g9, [down, up]).carried()] == ["G9"]
     assert _rerun(g9, [up, down]).carried() == []
 
@@ -918,9 +918,40 @@ def test_a_file_name_cannot_add_a_line_pr_duet_reads_back():
 def test_a_settled_line_counts_only_in_the_trailer():
     g9 = PRComment(kind="inline", id=9, author="me", body="> **P1.** old", created_at="t", path="a.py")
     line = "<!-- pr-duet:settled G9 level=P2 confirmed=yes -->"
-    assert _rerun(g9, [_review(1, f"<!-- pr-duet head=x -->\n{line}\n")]).carried() == []
-    for body in (f"<!-- pr-duet head=x -->\n{line}\nvisible text\n", f"{line}\n> **P1.** x\n\n`a.py`\n"):
+    assert _rerun(g9, [_review(1, f"<!-- pr-duet head=x -->\n{TRAILER}\n\n{line}\n")]).carried() == []
+    for body in (
+        f"<!-- pr-duet head=x -->\n{line}\n",  # no TRAILER line
+        f"<!-- pr-duet head=x -->\n{TRAILER}\nvisible text\n{line}\n",
+        f"{line}\n> **P1.** x\n\n`a.py`\n",
+    ):
         assert [p.id for p in _rerun(g9, [_review(1, body)]).carried()] == ["G9"]
     # a folded section appended after a 422 comes after the trailer
-    folded = f"<!-- pr-duet head=x -->\n{line}\n\n### Comments GitHub could not anchor to the diff\n\nx\n"
+    folded = f"<!-- pr-duet head=x -->\n{TRAILER}\n{line}\n\n### Comments GitHub could not anchor to the diff\n\nx\n"
     assert _rerun(g9, [_review(1, folded)]).carried() == []
+
+
+def test_a_quoted_section_heading_does_not_move_the_trailer():
+    from pr_duet.priors import unread_folds
+    from pr_duet.render import fold_comments
+    from pr_duet.run import suggest_event
+
+    # review 2 confirms G9 by a repeat, and another finding outside the diff quotes both section headings, the
+    # trailer marker and a settled line in its evidence; GitHub then refuses an anchor and the comments are folded
+    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1, unconfirmed.** old", created_at="t", path="a.py")
+    quoted = "<!-- pr-duet:settled G9 level=P2 confirmed=no -->"
+    evidence = f"```\n{FOLD_HEADING}\n{TRAILER}\n{quoted}\n```\n{OUTSIDE_HEADING}\n> **P1.** x"
+    second = _rerun(g9, [], [_repeat(), finding("C2", file="other.py", start=5, end=5, evidence=evidence)])
+    out = render_review(second, diffmap(), RenderMeta(HEAD, 1))
+    assert out.in_body == ["C2"]
+    body = out.body + fold_comments(out.comments)
+    lines = body.splitlines()
+    assert lines.count(FOLD_HEADING) == 1 and lines.count(TRAILER) == 1 and quoted not in lines
+    assert f" {FOLD_HEADING}" in lines and f" {OUTSIDE_HEADING}" in lines
+    third = _rerun(g9, [_review(1, body)])
+    assert [p.id for p in third.carried()] == ["G9", "G1-1"] and suggest_event(third) == "request-changes"
+    assert third.priors["G9"].confirmed and third.priors["G1-1"].path == "other.py"
+    # a body with no FOLDED line, the heading quoted in a pre-existing finding, is not taken for an older fold
+    pre = render_review(
+        agreed_state([finding("C1", origin="pre-existing", evidence=evidence)]), diffmap(), RenderMeta(HEAD, 1)
+    )
+    assert FOLDED not in pre.body and "### Pre-existing issues" in pre.body and not unread_folds(pre.body)

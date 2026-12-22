@@ -2,8 +2,9 @@
 
 A rerun on a new head must not post again what the author already answered. Each inline comment of a pr-duet
 review becomes a prior with the id `G<comment id>` (a finding in the review body, outside the diff or folded there
-after GitHub would not anchor it, gets `G<review id>-<n>`); the replies by people with write access travel with it, so the reviewers can tell a fixed
-finding from a declined one. How the reviewers and the orchestrator settle a prior is in
+after GitHub would not anchor it, gets `G<review id>-<n>`); the replies by people with write access travel with it
+(for a body finding, their PR comments that link to its review), so the reviewers can tell a fixed finding from a
+declined one. How the reviewers and the orchestrator settle a prior is in
 `docs/review-protocol.md`, section "Earlier pr-duet findings"."""
 
 from __future__ import annotations
@@ -18,8 +19,11 @@ from .forge import PRComment
 RERAISE = "Raised again after the author declined it"
 # A hidden line at the end of a review body: how that review settled an open prior a finding repeated, which the
 # prior's own comment no longer says (render.settled_lines). The newest one wins over the comment's head. Only the
-# trailer pr-duet writes counts: the run of them at the body's end, or before a folded section (_trailer).
+# trailer pr-duet writes counts: the run of them right after the TRAILER line (_trailer).
 SETTLED = re.compile(r"^<!-- pr-duet:settled (G\d+(?:-\d+)?) level=(P[0-2]) confirmed=(yes|no) -->$")
+# The hidden line that opens that trailer. No text a model, a PR or a person wrote can put it on a line of its own:
+# render escapes every `<!--` in it (render._safe), so it is the boundary, not a visible heading.
+TRAILER = "<!-- pr-duet:trailer -->"
 # A hidden line before each finding in a review body that is a prior: one outside the diff (render._body_sections)
 # and each inline comment folded in after GitHub refused its anchor (render.fold_comments): the path and line, as
 # JSON. The comment runs to the next one or the body's end.
@@ -129,19 +133,20 @@ def unread_folds(body: str) -> bool:
 
 
 def _trailer(body: str) -> list[str]:
-    """The hidden lines render puts at the end of a review body (SETTLED), before a folded section appended after
-    a 422: the run of lines at the end that match, blank lines skipped. One elsewhere in the body marks nothing."""
+    """The hidden lines render puts at the end of a review body (SETTLED): the run of them right after the last
+    TRAILER line, blank lines skipped, whatever follows (a section folded in after a 422). One elsewhere in the
+    body, or a body without TRAILER, marks nothing."""
     lines = body.splitlines()
-    if FOLD_HEADING in lines:
-        lines = lines[: len(lines) - lines[::-1].index(FOLD_HEADING) - 1]
+    if TRAILER not in lines:
+        return []
     out: list[str] = []
-    for line in reversed(lines):
+    for line in lines[len(lines) - lines[::-1].index(TRAILER) :]:
         if not line.strip():
             continue
         if not SETTLED.match(line):
             break
         out.append(line)
-    return out[::-1]
+    return out
 
 
 def build(
@@ -151,10 +156,11 @@ def build(
     own_bodies: Sequence[PRComment | str] = (),
 ) -> list[Prior]:
     """A prior per own inline comment, in the order given, with the replies of its thread by `created_at`, then one
-    per finding in a review body behind a FOLDED line (`G<review id>-<n>`), which has no thread. `own_bodies`: pr-duet's own
-    earlier reviews, oldest first, for the re-raises posted there, the folded comments, and how each review
-    settled the priors its findings repeated (SETTLED). A bare body string gives no folded priors: they need the
-    review's id."""
+    per finding in a review body behind a FOLDED line (`G<review id>-<n>`), which has no thread: its replies are the
+    conversation comments and review bodies in `replies` that link to that review (`#pullrequestreview-<id>`), the
+    only way an author can answer it. `own_bodies`: pr-duet's own earlier reviews, oldest first, for the re-raises
+    posted there, the folded comments, and how each review settled the priors its findings repeated (SETTLED). A
+    bare body string gives no folded priors: they need the review's id."""
     out = []
     by_id = {c.id: c for c in own_inline}
     reraised: set[int] = set()
@@ -187,6 +193,10 @@ def build(
     for r in own_bodies:
         if isinstance(r, str) or not r.id:
             continue
+        link = re.compile(rf"pullrequestreview-{r.id}(?!\d)")
+        answers = sorted(
+            (c for c in replies if c.kind != "inline" and link.search(c.body)), key=lambda c: (c.created_at, c.id)
+        )
         for n, (where, text) in enumerate(_folded(r.body), 1):
             level, claim, reraise, confirmed = parse_head(text)
             out.append(
@@ -201,6 +211,7 @@ def build(
                     confirmed=confirmed,
                     resolved=None,
                     url=f"{pr_url}#pullrequestreview-{r.id}",
+                    replies=list(answers),
                 )
             )
     settled: dict[str, tuple[str, bool]] = {}

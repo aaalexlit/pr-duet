@@ -486,7 +486,10 @@ def _existing_comments(
     # pr-duet's own review bodies, oldest first (forge.pr_comments): the re-raises and the comments folded in there,
     # and how each review settled the priors its findings repeated
     own_bodies = [c for c in marked_all if c.kind == "review" and trusted(c)]
-    priors = build_priors(own_inline, replies, f"https://{target.host}/{target.slug}/pull/{target.number}", own_bodies)
+    # a finding in a review body has no thread: a writer's conversation comment or review that links to that review
+    # is its reply, and stays in `kept` too, as it may say more
+    answers = replies + [c for c in kept if c.kind != "inline"]
+    priors = build_priors(own_inline, answers, f"https://{target.host}/{target.slug}/pull/{target.number}", own_bodies)
     withheld = sum(c.author in unchecked for c in others)
     # a marked comment whose author's check failed may be one of pr-duet's earlier findings, now left out; so may a
     # blocker an older pr-duet folded into a review body without the lines that make it a prior

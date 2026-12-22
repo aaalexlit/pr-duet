@@ -729,6 +729,54 @@ def test_prepare_since_with_a_mode_only_change_since_it_falls_back(tmp_path: Pat
     remove_worktree(repo, wt)
 
 
+@pytest.mark.parametrize("restored", ["echo hi\n", "echo hi\necho bye\n"])
+def test_prepare_since_with_a_deleted_executable_restored_without_its_bit_falls_back(tmp_path: Path, restored: str):
+    # job.sh is executable at base, absent at `since`, and back at head without the bit: in the delta it is an added
+    # file (zero old mode), and the PR diff shows the lost bit with no line the delta shares, or only the edited one
+    repo, _ = _repo(tmp_path, {"job.sh": "echo hi\n", "app.py": "a = 1\n"})
+    run(["git", "checkout", "-q", "main"], repo)
+    run(["git", "update-index", "--chmod=+x", "job.sh"], repo)
+    run(["git", "commit", "-q", "-m", "exec"], repo)
+    base = _git_out(["git", "rev-parse", "HEAD"], repo)
+    run(["git", "checkout", "-q", "-B", "feature", base], repo)
+    run(["git", "rm", "-q", "-f", "job.sh"], repo)
+    since = _commit_on(repo, "", {"app.py": "a = 2\n"}, branch="feature")
+    head = _commit_on(repo, "", {"job.sh": restored, "app.py": "a = 3\n"}, branch="feature")
+    assert _git_out(["git", "ls-tree", head, "job.sh"], repo).startswith("100644")
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    assert "old mode 100755" in co.patch
+    _assert_full(co, wt, "a file whose mode the PR changes changed since it")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_from_a_subdirectory_limits_the_delta_to_the_root_paths(tmp_path: Path):
+    # run from pkg/ of the user's checkout, `:(literal)README.md` would name pkg/README.md, not the root file
+    repo, base = _repo(tmp_path, {"README.md": "r1\n", "app.py": "a = 1\n"})
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "README.md").write_text("p1\n")
+    run(["git", "add", "pkg"], repo)
+    since = _commit_on(repo, "", {"README.md": "r2\n"}, branch="feature")
+    head = _commit_on(repo, "", {"README.md": "r2\nr3\n", "app.py": "a = 2\n"}, branch="feature")
+    wt = tmp_path / "wt"
+    co = prepare(repo / "pkg", wt, base, head, None, since=since)
+    assert co.scope == {"mode": "delta", "since": since}
+    assert co.delta_lines == {"README.md": {2}, "app.py": {1}, "pkg/README.md": set()}
+    remove_worktree(repo, wt)
+
+
+def test_prepare_from_a_subdirectory_still_refuses_an_option_like_name_at_the_root(remote_and_clone, tmp_path):
+    bare, clone, base, head = remote_and_clone
+    (clone / "sub").mkdir()
+    (clone / "sub" / "x.py").write_text("x")
+    (clone / "--output").write_text("x")
+    run(["git", "add", "sub", "--", "--output"], clone)
+    run(["git", "commit", "-q", "-m", "evil"], clone)
+    head2 = _git_out(["git", "rev-parse", "HEAD"], clone)
+    with pytest.raises(CheckoutError, match="named like an option.*--output"):
+        prepare(clone / "sub", tmp_path / "wt", base, head2, None)
+
+
 def test_prepare_since_with_a_binary_change_since_it_falls_back(tmp_path: Path):
     repo, base = _repo(tmp_path, {"app.py": "a = 1\n"})
     since = _commit_on(repo, "", {"app.py": "a = 2\n"}, branch="feature")

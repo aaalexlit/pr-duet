@@ -446,7 +446,9 @@ def _delta_checked(
     paths = sorted(_changed_paths(clone, [f"{base_sha}...{head_sha}"], env) | parse_new_side(patch).paths)
     if not paths:  # an empty pathspec would mean every path
         return "", "the PR diff has no paths to limit the delta to", None
-    pathspec = [f":(literal){p}" for p in paths]
+    # `top`: git reads a pathspec against the current directory, and the clone may be a subdirectory of the user's
+    # checkout (run._resolve_clone), while the names are relative to the repository root
+    pathspec = [f":(top,literal){p}" for p in paths]
     try:
         delta = git([*_DIFF_FLAGS, since, head_sha, "--", *pathspec], cwd=clone, env=env)
     except CheckoutError:
@@ -472,6 +474,11 @@ def _delta_checked(
     changed = _changed_paths(clone, [since, head_sha, "--", *pathspec], env)
     if changed - set(dm.files) or _mode_changed(clone, [since, head_sha, "--", *pathspec], env):
         return "", "a file's mode or binary content changed since it, with no line to anchor on", None
+    # A file deleted after base and put back since it with another mode is an added file in the delta, whose zero
+    # old mode _mode_changed skips, while the PR diff shows only the mode change, with no line the delta shares:
+    # a finding that the script no longer runs would be outside the delta.
+    if _mode_changed(clone, [f"{base_sha}...{head_sha}", "--", *pathspec], env) & set(dm.files):
+        return "", "a file whose mode the PR changes changed since it, with no line to anchor on", None
     # A hunk put back to its base version is like a file put back: in neither patch's lines, yet what it took away
     # can break a caller, and a finding anchored on the removal would be outside the delta.
     at_since = parse_new_side(git([*_DIFF_FLAGS, f"{base_sha}...{since}", "--", *pathspec], cwd=clone, env=env))
@@ -515,7 +522,10 @@ def prepare(
         # reviewed at all, at any depth (`git -C sub log *` sees sub's names).
         option_like = [
             n
-            for n in git(["ls-tree", "-r", "--name-only", "-z", head_sha], cwd=clone, env=env).split("\0")
+            # --full-tree: from a subdirectory of the user's checkout, ls-tree would list only that subdirectory
+            for n in git(["ls-tree", "-r", "--full-tree", "--name-only", "-z", head_sha], cwd=clone, env=env).split(
+                "\0"
+            )
             if any(part.startswith("-") for part in n.split("/"))
         ]
         if option_like:
