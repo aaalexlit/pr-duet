@@ -715,37 +715,30 @@ def test_existing_comments_moves_own_thread_replies_to_priors(env):
     assert record["priors"] == 1
 
 
-def test_a_writers_comment_linking_a_review_answers_its_body_findings(env):
-    from pr_duet.protocol import PriorStatus
-    from pr_duet.state import ReviewState
-
+def test_a_finding_in_a_review_body_is_not_a_prior(env):
+    # outside the diff, folded in after a 422 (with the hidden line an earlier version wrote) or pre-existing: no
+    # thread, not tracked across runs, and no reason to call the earlier findings unread
     body = (
         "<!-- pr-duet head=abc rounds=2 agreed=1 disputed=0 -->\n\n### Findings outside the diff\n\n"
-        '<!-- pr-duet:folded {"path": "lib.py", "line": 4} -->\n> [!WARNING]\n> **P1.** Breaks the caller.\n'
+        '<!-- pr-duet:folded {"path": "lib.py", "line": 4} -->\n> [!WARNING]\n> **P1.** Breaks the caller.\n\n'
+        "### Comments GitHub could not anchor to the diff\n\n`a.py:3`\n\n> [!WARNING]\n> **P1.** Folded.\n"
     )
-    url = "https://github.com/o/r/pull/7#pullrequestreview-"
     gh, _ = gh_for(
         env["head"],
         env["base"],
         reviews=[
             {"id": 6, "user": {"login": "me"}, "body": body},
-            {"id": 8, "user": {"login": "lead"}, "body": f"Keeping lib.py as is: {url}6"},
-        ],
-        issue_comments=[
-            {"id": 20, "user": {"login": "lead"}, "body": f"Not about that one: {url}60"},
-            {"id": 21, "user": {"login": "stranger"}, "body": f"Declined: {url}6"},
+            {
+                "id": 8,
+                "user": {"login": "lead"},
+                "body": "Keeping lib.py as is: https://github.com/o/r/pull/7#pullrequestreview-6",
+            },
         ],
         writers=["lead", "me"],
     )
-    kept, _, _, priors = _existing(env, gh)
-    (p,) = priors
-    assert p.id == "G6-1" and [r.id for r in p.replies] == [8]  # neither the other review's link nor a stranger's
-    assert sorted(c.id for c in kept) == [8, 20]  # a linking comment stays "already raised" too
-    st = ReviewState(4, 0.5)
-    st.set_priors(priors)
-    st.settle_priors({"claude": [PriorStatus("G6-1", "declined", "r")], "codex": [PriorStatus("G6-1", "open", "r")]})
-    st.end_round(1)
-    assert p.status == "declined" and st.carried() == []
+    kept, _, record, priors = _existing(env, gh)
+    assert priors == [] and record["priors"] == 0 and record["priors_unread"] is False
+    assert [c.id for c in kept] == [8]  # the writer's review stays "already raised"
 
 
 MARKED = "<!-- pr-duet:C1 status=agreed level=P2 -->\n> **P2.** Spoofed claim."

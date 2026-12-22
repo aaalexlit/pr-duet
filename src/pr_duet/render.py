@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 
 from pr_duet.diff import DiffMap, anchor
 from pr_duet.forge import marker
-from pr_duet.priors import FOLD_HEADING, FOLDED, OUTSIDE_HEADING, RERAISE, TRAILER, Prior
+from pr_duet.priors import RERAISE, Prior
 from pr_duet.state import LEVEL_ORDER, FindingState, ReviewState
 
 ALERT = {"P0": "CAUTION", "P1": "WARNING", "P2": "NOTE"}
@@ -15,8 +14,6 @@ NAME = {"claude": "Claude", "codex": "Codex"}
 # Styles (config.STYLES): full says who found each finding, who judged it, the debate, the run's models and
 # rounds; facts gives the findings alone, with nothing visible that says how they were reached.
 BLOCKING_LINE = "Only agreed P0 and P1 findings block merging. P2 and {word} findings are suggestions."
-# under each body section of findings with no thread (priors.build takes a linking comment as the reply)
-NO_THREAD_NOTE = "These have no thread: to decline one, say so in a PR comment that links this review."
 PRE_EXISTING_NOTE = (
     "Already present at the base commit, on code this PR touches. This PR did not introduce them and they do not "
     "count against it."
@@ -52,28 +49,15 @@ def _one_line(text: str) -> str:
 
 
 def _safe(text: str) -> str:
-    """Model or PR text for a body or comment: no `<!--` or `-->`, so it cannot add a hidden line pr-duet reads back
-    (priors.TRAILER, SETTLED, FOLDED), and a line that is a section heading pr-duet looks for in an older body
-    (priors.unread_folds) is indented by a space, which renders the same."""
-    text = text.replace("<!--", "<!- -").replace("-->", "- ->")
-    return "".join(
-        f" {ln}" if ln.splitlines()[0] in (FOLD_HEADING, OUTSIDE_HEADING) else ln
-        for ln in text.splitlines(keepends=True)
-    )
+    """Model or PR text for a body or comment: no `<!--` or `-->`, so it cannot add a hidden line or a marker."""
+    return text.replace("<!--", "<!- -").replace("-->", "- ->")
 
 
 def _path(path: str) -> str:
     """A file path for the body: a PR's file name (or a model's `file`) may hold a newline or a marker, which would
-    let it add a line pr-duet reads back (priors.SETTLED, priors.FOLDED). Unprintable characters are written as
-    escapes and the path is made safe like model text."""
+    let it add a line of its own. Unprintable characters are written as escapes and the path is made safe like model
+    text."""
     return _safe("".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in path))
-
-
-def _folded_line(path: str, line: int) -> str:
-    """The hidden line before a comment in the body that the next run takes as a prior (priors.build): its path
-    and line as JSON, with `<` and `>` escaped so a path cannot end the HTML comment."""
-    where = json.dumps({"path": path, "line": line}).replace("<", "\\u003c").replace(">", "\\u003e")
-    return f"{FOLDED}{where} -->"
 
 
 def _reraise_line(url: str) -> str:
@@ -263,46 +247,15 @@ def _body_sections(
                 lines.append(f"- {tag} {claim} \u2014 earlier: {url}")
         lines += [f"- {p.level} {_safe(_one_line(p.claim))} \u2014 earlier: {p.url}" for p in carried]
     if in_body:
-        lines += ["", OUTSIDE_HEADING, "", NO_THREAD_NOTE, ""]
+        lines += ["", "### Findings outside the diff", ""]
         for fs in in_body:
             note = "no changed line in this file to anchor to"
-            # the hidden line makes it a prior on the next run, as a folded comment is: it has no thread either
-            lines += [_folded_line(fs.finding.file, fs.finding.line_start)]
             lines += [render_comment(fs, note, style, _reraise_url(state, fs)), ""]
     if pre_existing:
         lines += ["", "### Pre-existing issues", "", PRE_EXISTING_NOTE, ""]
         for fs in pre_existing:
-            # a permitted P0 re-raise links its prior here too, or the next run would not know it was raised again
-            lines += [render_comment(fs, style=style, reraise_url=_reraise_url(state, fs)), ""]
+            lines += [render_comment(fs, style=style), ""]
     return lines
-
-
-def settled_lines(state: ReviewState) -> list[str]:
-    """Hidden lines, one per open prior a posted finding repeats, saying how this review settled it. The repeat
-    gets no inline comment of its own (it is listed as still open, held back as a follow-up, or pre-existing), so
-    without them the next run would read the prior's level and confirmation from its first comment alone: a P1
-    first posted unconfirmed and confirmed by a later review would stop blocking, and one the reviewers agreed down
-    to P2 or pre-existing would block again. A disputed repeat of a confirmed blocker leaves the blocker standing, at
-    its own level: a disputed P0 repeat of a P1 blocker is shown as P0 here but stays a confirmed P1.
-    priors.build reads them back (priors.SETTLED)."""
-    blockers = {p.id: p for p in state.carried()}
-    settled: dict[str, tuple[str, bool]] = {}
-    for fs in state.posted():
-        p = state.priors.get(fs.finding.repeats or "")
-        if p is None or p.status != "open":
-            continue
-        blocker = blockers.get(p.id)
-        if blocker is not None:  # the blocker's own level: a disputed escalation of it was not agreed
-            level, confirmed = blocker.level, True
-        else:  # a pre-existing defect does not count against the PR: no longer a confirmed blocker of it
-            level, confirmed = fs.level, fs.status == "agreed" and not fs.pre_existing
-        rank = (confirmed, -LEVEL_ORDER[level])
-        if p.id not in settled or rank > (settled[p.id][1], -LEVEL_ORDER[settled[p.id][0]]):
-            settled[p.id] = (level, confirmed)
-    return [
-        f"<!-- pr-duet:settled {pid} level={level} confirmed={'yes' if confirmed else 'no'} -->"
-        for pid, (level, confirmed) in settled.items()
-    ]
 
 
 def _render_followups(
@@ -337,9 +290,6 @@ def render_review(
     if blocking_only and followups:
         raise ValueError("blocking_only and followups are exclusive")
     posted = state.posted()
-    # the trailer the next run reads (priors._trailer): TRAILER, then the lines. A 422 fold may follow it.
-    trailer = settled_lines(state)
-    settled = "".join(f"\n{line}" for line in [TRAILER, *trailer]) if trailer else ""
     # earlier confirmed blockers still open: they block in every variant. One a listed introduced finding repeats
     # (a disputed repeat) is listed by that finding, not twice, at the blocker's level or higher.
     blockers = {p.id: p for p in state.carried()}
@@ -358,7 +308,7 @@ def render_review(
     if not posted and not carried:
         unchecked = _unchecked_note(state)
         body = f"{head_marker}\n{_clean_note(state, meta, omitted)}\n" + (f"\n{unchecked}\n" if unchecked else "")
-        return Rendered(body + (f"{settled}\n" if settled else ""))
+        return Rendered(body)
     counts = state.counts()
     introduced = [fs for fs in posted if not fs.pre_existing]
     pre_existing = [fs for fs in posted if fs.pre_existing]
@@ -406,14 +356,13 @@ def render_review(
         lines += ["", _not_posted(omitted)]
     lines += _body_sections(state, style, still_open, carried, in_body, pre_existing)
     ids = [fs.finding.id for fs in in_body + pre_existing]
-    return Rendered("\n".join(lines).rstrip() + "\n" + (f"{settled}\n" if settled else ""), comments, ids)
+    return Rendered("\n".join(lines).rstrip() + "\n", comments, ids)
 
 
 def fold_comments(comments: list[dict]) -> str:
-    """The inline comments as a body section, for a review GitHub would not anchor (422 on a comment line). A hidden
-    line before each gives its path and line, so the next run takes it as a prior like an inline comment
-    (priors.build). The visible path is escaped (`_path`) so a file name cannot add a line."""
-    lines = ["", FOLD_HEADING, "", NO_THREAD_NOTE, ""]
+    """The inline comments as a body section, for a review GitHub would not anchor (422 on a comment line). The path
+    is escaped (`_path`) so a file name cannot add a line."""
+    lines = ["", "### Comments GitHub could not anchor to the diff", ""]
     for c in comments:
-        lines += [_folded_line(c["path"], c["line"]), f"`{_path(c['path'])}:{c['line']}`", "", c["body"], ""]
+        lines += [f"`{_path(c['path'])}:{c['line']}`", "", c["body"], ""]
     return "\n".join(lines)

@@ -476,9 +476,7 @@ def _priors_section(ctx: BriefContext) -> str:
     return (
         "## Earlier pr-duet findings\n\n"
         "pr-duet itself posted these inline findings on this PR in an earlier review, one JSON object per line, "
-        "with the replies people with write access left in their threads (a finding from a review body has no "
-        "thread: its replies are the PR comments and reviews that link to that review). For each one, return a "
-        "status in "
+        "with the replies people with write access left in their threads. For each one, return a status in "
         "`priors` (exactly these ids, each once):\n\n"
         "- `fixed`: the defect is gone at head. Check the code, not a reply.\n"
         "- `declined`: a reply says it will not be changed, whatever the reason (by design, accepted risk, "

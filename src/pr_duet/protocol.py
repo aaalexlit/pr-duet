@@ -20,7 +20,7 @@ FINDINGS_SCHEMA_NAME = "pr-duet.findings.v2"
 CROSS_SCHEMA_NAME = "pr-duet.cross.v2"
 
 _ID_RE = re.compile(r"^[CX]\d+$")
-_PRIOR_ID_RE = re.compile(r"^G\d+(?:-\d+)?$")  # G<comment id>, or G<review id>-<n> (priors.build)
+_PRIOR_ID_RE = re.compile(r"^G\d+$")  # G<comment id> (priors.build)
 
 
 class DocError(ValueError):

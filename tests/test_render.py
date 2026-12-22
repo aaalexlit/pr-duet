@@ -1,6 +1,6 @@
 from pr_duet.diff import DiffMap
 from pr_duet.forge import PRComment
-from pr_duet.priors import FOLD_HEADING, FOLDED, OUTSIDE_HEADING, TRAILER, Prior, build
+from pr_duet.priors import Prior, build
 from pr_duet.protocol import CrossDoc, Finding, Response, Verdict
 from pr_duet.render import ALERT, Rendered, RenderMeta, render_comment, render_review
 from pr_duet.state import ReviewState
@@ -214,9 +214,7 @@ def test_facts_review_body():
         "| unconfirmed | 1 |",
     ]
     assert "- P0 `a.py:3` Claim." in out.body and "### Findings outside the diff" in out.body
-    # the hidden line that makes a finding outside the diff a prior is an HTML comment, not visible text
-    visible = "\n".join(line for line in body[1:] if not line.startswith(FOLDED))
-    visible += "".join(c["body"] for c in out.comments)
+    visible = "\n".join(body[1:]) + "".join(c["body"] for c in out.comments)
     assert not any(word in visible for word in PROVENANCE + ("claude-x", "gpt-x")), visible
     assert [c["path"] for c in out.comments] == ["a.py", "b.py"] and out.in_body == ["X2"]
     empty = ReviewState(4, 0.5)
@@ -392,8 +390,7 @@ def test_clean_note_priors_summary():
     st.end_round(1)
     body = render_review(st, DiffMap(), RenderMeta(HEAD, 1)).body
     assert body.splitlines()[1] == (
-        f"pr-duet found no issues at `{HEAD[:7]}`. "
-        "Earlier findings: 1 fixed, 2 declined by the author."
+        f"pr-duet found no issues at `{HEAD[:7]}`. Earlier findings: 1 fixed, 2 declined by the author."
     )
     only_open = ReviewState(4, 0.5)
     only_open.set_priors([mk_prior(4, "open")])
@@ -450,22 +447,6 @@ def test_reraise_round_trips_through_priors_build():
         assert priors["G5"].reraised and not priors["G5"].reraise
         assert priors["G6"].reraise and not priors["G6"].reraised
         assert (priors["G6"].level, priors["G6"].claim) == ("P0", "Injection again.")
-
-
-def test_a_reraise_in_the_review_body_round_trips_through_priors_build():
-    from pr_duet.render import fold_comments
-
-    st = reraise_finding_state()
-    old = PRComment(kind="inline", id=5, author="me", body="> **P1.** old claim", created_at="t", path="a.py", line=3)
-    for style in ("facts", "full"):
-        unanchored = render_review(st, DiffMap(), RenderMeta(HEAD, 1), style=style)  # no line: in the body
-        assert unanchored.comments == [] and "Raised again" in unanchored.body
-        folded = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)  # GitHub refused the anchor
-        for body in (unanchored.body, folded.body + fold_comments(folded.comments)):
-            assert build([old], [], PR_URL)[0].reraised is False
-            assert build([old], [], PR_URL, [body])[0].reraised is True
-    quoted = "Evidence: Raised again after the author declined it: " + PR_URL + "#discussion_r5\nmore"
-    assert build([old], [], PR_URL, [quoted])[0].reraised is False
 
 
 def test_blocking_only_drops_p2_and_unconfirmed():
@@ -721,237 +702,34 @@ def test_followups_and_blocking_only_are_exclusive():
         render_review(build_state(), diffmap(), RenderMeta(HEAD, 4), blocking_only=True, followups=True)
 
 
-def test_a_pre_existing_p0_reraise_links_its_prior_and_round_trips():
-    st = ReviewState(4, 0.5)
-    st.set_priors([mk_prior(5, "declined")])
-    f = finding("C1", axis="security", claim="Injection again.", origin="pre-existing")
-    f.repeats = "G5"
-    st.add_findings("claude", [f], 1)
-    st.findings["C1"].status, st.findings["C1"].awaiting = "agreed", "none"
-    st.end_round(1)
-    old = PRComment(kind="inline", id=5, author="me", body="> **P1.** old claim", created_at="t", path="a.py", line=3)
-    for style in ("facts", "full"):
-        out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)
-        assert "### Pre-existing issues" in out.body and out.comments == []
-        assert f"Raised again after the author declined it: {PR_URL}#discussion_r5" in out.body
-        assert build([old], [], PR_URL, [out.body])[0].reraised is True
-
-
-def _review(rid: int, body: str) -> PRComment:
-    return PRComment(kind="review", id=rid, author="me", body=body, created_at=f"t{rid}")
-
-
-def _rerun(own: PRComment, reviews: list[PRComment], findings=()) -> ReviewState:
-    """The next run: G<own.id> built back from GitHub, left open by both reviewers, with `findings` agreed."""
-    from pr_duet.protocol import PriorStatus
-
-    st = ReviewState(4, 0.5)
-    st.set_priors(build([own], [], PR_URL, reviews))
-    st.settle_priors({side: [PriorStatus(f"G{own.id}", "open", "r")] for side in ("claude", "codex")})
-    st.add_findings("claude", list(findings), 1)
-    for fs in st.findings.values():
-        fs.status, fs.awaiting = "agreed", "none"
-    st.end_round(1)
-    return st
-
-
-def _repeat(**kw) -> Finding:
-    f = finding("C1", **kw)
-    f.repeats = "G9"
-    return f
-
-
-def test_a_blocker_confirmed_by_a_repeat_still_blocks_in_the_review_after():
-    from pr_duet.run import suggest_event
-
-    # review 1 posted G9 unconfirmed; review 2 agreed on a repeat of it, listed as still open with no comment
-    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1, unconfirmed.** old", created_at="t", path="a.py")
-    second = _rerun(g9, [], [_repeat()])
-    assert suggest_event(second) == "request-changes"
-    for style in ("full", "facts"):
-        for b in (False, True):
-            body = render_review(second, diffmap(), RenderMeta(HEAD, 1), style=style, blocking_only=b).body
-            assert "<!-- pr-duet:settled G9 level=P1 confirmed=yes -->" in body.splitlines()
-            # review 3: neither reviewer repeats it, and it still blocks
-            third = _rerun(g9, [_review(1, body)])
-            assert [p.id for p in third.carried()] == ["G9"] and suggest_event(third) == "request-changes"
-    assert _rerun(g9, []).carried() == []  # without review 2's line, G9 reads as unconfirmed
-
-
-def test_a_blocker_agreed_down_by_a_repeat_stops_blocking_in_the_review_after():
-    from pr_duet.run import suggest_event
-
-    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1.** old", created_at="t", path="a.py")
-    assert [p.id for p in _rerun(g9, []).carried()] == ["G9"]
-    for repeat, line in (
-        (_repeat(severity="non-blocking"), "<!-- pr-duet:settled G9 level=P2 confirmed=yes -->"),
-        (_repeat(origin="pre-existing"), "<!-- pr-duet:settled G9 level=P1 confirmed=no -->"),
-    ):
-        second = _rerun(g9, [], [repeat])
-        for b in (False, True):
-            body = render_review(second, diffmap(), RenderMeta(HEAD, 1), blocking_only=b).body
-            assert line in body.splitlines()
-            third = _rerun(g9, [_review(1, body)])
-            assert third.carried() == [] and suggest_event(third) == "approve"
-    # the newest review's line wins
-    up = _review(2, f"<!-- pr-duet head=x -->\n{TRAILER}\n<!-- pr-duet:settled G9 level=P1 confirmed=yes -->")
-    down = _review(1, f"<!-- pr-duet head=x -->\n{TRAILER}\n<!-- pr-duet:settled G9 level=P2 confirmed=yes -->")
-    assert [p.id for p in _rerun(g9, [down, up]).carried()] == ["G9"]
-    assert _rerun(g9, [up, down]).carried() == []
-
-
-def test_a_disputed_repeat_of_a_blocker_leaves_it_blocking_in_the_review_after():
-    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1.** old", created_at="t", path="a.py")
-    second = _rerun(g9, [], [_repeat(severity="non-blocking")])
-    second.findings["C1"].status = "disputed"
-    body = render_review(second, diffmap(), RenderMeta(HEAD, 1)).body
-    assert "<!-- pr-duet:settled G9 level=P1 confirmed=yes -->" in body.splitlines()
-    assert [p.id for p in _rerun(g9, [_review(1, body)]).carried()] == ["G9"]
-
-
-def test_a_folded_comment_comes_back_as_a_prior():
-    from pr_duet.render import fold_comments
-    from pr_duet.run import suggest_event
-
-    st = agreed_state([finding("C1", claim="Breaks the caller.")])
-    for style in ("full", "facts"):
-        out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)
-        body = out.body + fold_comments(out.comments)  # GitHub refused the anchor (run._post_with_fallback)
-        (p,) = build([], [], PR_URL, [_review(44, body)])
-        assert (p.id, p.path, p.line, p.level, p.confirmed) == ("G44-1", "a.py", 3, "P1", True)
-        assert p.claim == "Breaks the caller." and p.url == f"{PR_URL}#pullrequestreview-44"
-        assert build([], [], PR_URL, [body]) == []  # a bare body has no review id to name it by
-        # the next run: left open by both reviewers and repeated by none, it still blocks
-        from pr_duet.protocol import PriorStatus
-
-        nxt = ReviewState(4, 0.5)
-        nxt.set_priors([p])
-        nxt.settle_priors({side: [PriorStatus("G44-1", "open", "r")] for side in ("claude", "codex")})
-        nxt.end_round(1)
-        assert suggest_event(nxt) == "request-changes"
-
-
-def test_a_folded_path_cannot_end_the_hidden_line():
+def test_no_variant_has_a_hidden_line_but_the_markers():
     from pr_duet.render import fold_comments
 
-    body = "<!-- pr-duet head=x -->" + fold_comments([{"path": "a-->b.py", "line": 2, "body": "> **P1.** x"}])
-    assert 'a-->b.py"' not in body
-    assert [(p.path, p.line) for p in build([], [], PR_URL, [_review(3, body)])] == [("a-->b.py", 2)]
-
-
-def test_an_older_fold_with_a_blocker_marks_the_priors_unread():
-    from pr_duet.priors import unread_folds
-
-    legacy = "<!-- pr-duet head=x -->\n\n### Comments GitHub could not anchor to the diff\n\n`a.py:3`\n\n> **P1.** x\n"
-    assert unread_folds(legacy)
-    assert not unread_folds(legacy.replace("**P1.**", "**P2.**"))
-    assert not unread_folds("<!-- pr-duet head=x -->\n> **P1.** x\n")
-
-
-def test_an_older_body_finding_outside_the_diff_with_a_blocker_marks_the_priors_unread():
-    from pr_duet.priors import unread_folds
-
-    legacy = "<!-- pr-duet head=x -->\n\n### Findings outside the diff\n\n> [!WARNING]\n> **P1.** x\n"
-    assert unread_folds(legacy)
-    assert not unread_folds(legacy.replace("**P1.**", "**P2.**"))
-    # a pre-existing P1 in the next section is no finding outside the diff
-    later = "\n### Pre-existing issues\n\n> **P1, pre-existing.** y\n"
-    assert not unread_folds(legacy.replace("**P1.**", "**P2.**") + later)
-
-
-def test_a_blocker_outside_the_diff_comes_back_as_a_prior_and_blocks_a_delta_review():
-    from pr_duet.protocol import PriorStatus
-    from pr_duet.render import fold_comments
-    from pr_duet.run import suggest_event
-
-    # C1 is on a file with no line in the diff: the body; C2 is folded in after GitHub refused its anchor
-    st = agreed_state([finding("C1", file="caller.py", start=40, end=41, claim="Breaks the caller."), finding("C2")])
-    for style in ("full", "facts"):
-        out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style)
-        assert out.in_body == ["C1"]
-        body = out.body + fold_comments(out.comments)
-        priors = build([], [], PR_URL, [_review(44, body)])
-        assert [(p.id, p.path, p.line, p.level, p.confirmed) for p in priors] == [
-            ("G44-1", "caller.py", 40, "P1", True),
-            ("G44-2", "a.py", 3, "P1", True),
+    # an open blocker repeated (agreed), a finding outside the diff, a pre-existing one and a carried blocker
+    st = carried_state(
+        [
+            finding("C1", start=4, end=4, claim="Old one."),
+            finding("C2", file="gone.py", start=1, end=1, claim="Nowhere."),
+            finding("C3", severity="non-blocking", origin="pre-existing", claim="Was there."),
         ]
-        assert priors[0].claim == "Breaks the caller."
-        # the next run is a delta review (`--since`) that touches neither file; nobody repeats the blocker
-        nxt = ReviewState(4, 0.5)
-        nxt.delta = {}
-        nxt.set_priors(priors[:1])
-        nxt.settle_priors({side: [PriorStatus("G44-1", "open", "r")] for side in ("claude", "codex")})
-        nxt.end_round(1)
-        assert [p.id for p in nxt.carried()] == ["G44-1"] and suggest_event(nxt) == "request-changes"
-        # a repeat of it is kept although it lies outside the delta
-        again = finding("C1", file="caller.py", start=40, end=41)
-        again.repeats = "G44-1"
-        assert [fs.finding.id for fs in nxt.add_findings("claude", [again], 1)] == ["C1"]
+    )
+    st.priors["G7"] = mk_prior(7, "open", line=4)
+    st.findings["C1"].finding.repeats = "G7"
+    for style in ("full", "facts"):
+        for kw in ({}, {"blocking_only": True}, {"followups": True}):
+            out = render_review(st, diffmap(), RenderMeta(HEAD, 1), style=style, **kw)
+            for text in (out.body + fold_comments(out.comments), *(c["body"] for c in out.comments)):
+                hidden = [ln for ln in text.splitlines() if "<!--" in ln]
+                assert all(ln.startswith(("<!-- pr-duet head=", "<!-- pr-duet:C", "<!-- pr-duet:X")) for ln in hidden)
+                assert not any(w in text for w in ("pr-duet:settled", "pr-duet:folded", "pr-duet:trailer"))
 
 
-def test_a_disputed_escalation_of_a_blocker_keeps_its_level_in_the_review_after():
-    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1.** old", created_at="t", path="a.py")
-    second = _rerun(g9, [], [_repeat(axis="security")])  # a P0 repeat of the P1 blocker
-    second.findings["C1"].status = "disputed"
-    body = render_review(second, diffmap(), RenderMeta(HEAD, 1)).body
-    assert "<!-- pr-duet:settled G9 level=P1 confirmed=yes -->" in body.splitlines()
-    third = _rerun(g9, [_review(1, body)])
-    assert [(p.id, p.level, p.confirmed) for p in third.carried()] == [("G9", "P1", True)]
-
-
-def test_a_file_name_cannot_add_a_line_pr_duet_reads_back():
+def test_a_file_name_cannot_add_a_line_of_its_own():
     from pr_duet.render import fold_comments
 
-    settled = "<!-- pr-duet:settled G9 level=P0 confirmed=yes -->"
-    fake = FOLDED + '{"path": "x.py", "line": 1} -->'
-    path = f"a.py\n{settled}\n{fake}\n> **P0.** injected\n{settled}"
-    g9 = PRComment(kind="inline", id=9, author="me", body="> **P2.** old", created_at="t", path="a.py")
+    path = "a.py\n<!-- pr-duet head=x -->\n> **P0.** injected"
     st = agreed_state([finding("C1", file=path, claim="Real.")])
     out = render_review(st, DiffMap({path: {3}}, {path: {3}}), RenderMeta(HEAD, 1))  # the PR has that file
     unanchored = render_review(st, DiffMap(), RenderMeta(HEAD, 1))  # in the body, outside the diff
     for body in (out.body + fold_comments(out.comments), unanchored.body):
-        assert settled not in body.splitlines() and fake not in body.splitlines()
-        priors = build([g9], [], PR_URL, [_review(44, body)])
-        assert [(p.id, p.path, p.level) for p in priors] == [("G9", "a.py", "P2"), ("G44-1", path, "P1")]
-
-
-def test_a_settled_line_counts_only_in_the_trailer():
-    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1.** old", created_at="t", path="a.py")
-    line = "<!-- pr-duet:settled G9 level=P2 confirmed=yes -->"
-    assert _rerun(g9, [_review(1, f"<!-- pr-duet head=x -->\n{TRAILER}\n\n{line}\n")]).carried() == []
-    for body in (
-        f"<!-- pr-duet head=x -->\n{line}\n",  # no TRAILER line
-        f"<!-- pr-duet head=x -->\n{TRAILER}\nvisible text\n{line}\n",
-        f"{line}\n> **P1.** x\n\n`a.py`\n",
-    ):
-        assert [p.id for p in _rerun(g9, [_review(1, body)]).carried()] == ["G9"]
-    # a folded section appended after a 422 comes after the trailer
-    folded = f"<!-- pr-duet head=x -->\n{TRAILER}\n{line}\n\n### Comments GitHub could not anchor to the diff\n\nx\n"
-    assert _rerun(g9, [_review(1, folded)]).carried() == []
-
-
-def test_a_quoted_section_heading_does_not_move_the_trailer():
-    from pr_duet.priors import unread_folds
-    from pr_duet.render import fold_comments
-    from pr_duet.run import suggest_event
-
-    # review 2 confirms G9 by a repeat, and another finding outside the diff quotes both section headings, the
-    # trailer marker and a settled line in its evidence; GitHub then refuses an anchor and the comments are folded
-    g9 = PRComment(kind="inline", id=9, author="me", body="> **P1, unconfirmed.** old", created_at="t", path="a.py")
-    quoted = "<!-- pr-duet:settled G9 level=P2 confirmed=no -->"
-    evidence = f"```\n{FOLD_HEADING}\n{TRAILER}\n{quoted}\n```\n{OUTSIDE_HEADING}\n> **P1.** x"
-    second = _rerun(g9, [], [_repeat(), finding("C2", file="other.py", start=5, end=5, evidence=evidence)])
-    out = render_review(second, diffmap(), RenderMeta(HEAD, 1))
-    assert out.in_body == ["C2"]
-    body = out.body + fold_comments(out.comments)
-    lines = body.splitlines()
-    assert lines.count(FOLD_HEADING) == 1 and lines.count(TRAILER) == 1 and quoted not in lines
-    assert f" {FOLD_HEADING}" in lines and f" {OUTSIDE_HEADING}" in lines
-    third = _rerun(g9, [_review(1, body)])
-    assert [p.id for p in third.carried()] == ["G9", "G1-1"] and suggest_event(third) == "request-changes"
-    assert third.priors["G9"].confirmed and third.priors["G1-1"].path == "other.py"
-    # a body with no FOLDED line, the heading quoted in a pre-existing finding, is not taken for an older fold
-    pre = render_review(
-        agreed_state([finding("C1", origin="pre-existing", evidence=evidence)]), diffmap(), RenderMeta(HEAD, 1)
-    )
-    assert FOLDED not in pre.body and "### Pre-existing issues" in pre.body and not unread_folds(pre.body)
+        assert "<!-- pr-duet head=x" not in body and "\n> **P0.** injected" not in body
