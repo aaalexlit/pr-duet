@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pr_duet.config import RepoLink
-from pr_duet.diff import intersect_added, parse_new_side
+from pr_duet.diff import DiffMap, intersect_added, parse_new_side
 
 STRIP_PATHS = (".claude", ".codex", ".agents", ".mcp.json")
 _EXCLUDE = (".git",)  # .pr-duet is fingerprinted: its inputs exist before the first fingerprint
@@ -385,9 +385,42 @@ def _delta(
 
 
 def _changed_paths(clone: Path, spec: list[str], env: dict | None) -> set[str]:
-    """Every path `git diff <spec>` names, both sides of a rename, unquoted (-z)."""
-    out = git(["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", *spec], cwd=clone, env=env)
+    """Every path `git diff <spec>` names, both sides of a rename, unquoted (-z). A change with no line in the patch,
+    a mode-only or binary one, is named too."""
+    out = git(
+        ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", *spec],
+        cwd=clone,
+        env=env,
+    )
     return {n for n in out.split("\0") if n}
+
+
+def _mode_changed(clone: Path, spec: list[str], env: dict | None) -> set[str]:
+    """The paths whose file mode `git diff <spec>` changes (an executable bit, a file turned symlink), from the raw
+    format: `:<old mode> <new mode> <old sha> <new sha> <status>` then the path, NUL-separated (-z). An added or
+    deleted file has an all-zero mode on one side and does not count."""
+    out = git(
+        ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", *spec], cwd=clone, env=env
+    ).split("\0")
+    changed = set()
+    for meta, path in zip(out[0::2], out[1::2]):
+        modes = meta.lstrip(":").split(" ")[:2]
+        if len(modes) == 2 and modes[0] != modes[1] and "000000" not in modes:
+            changed.add(path)
+    return changed
+
+
+def _reverts(pr: DiffMap, at_since: DiffMap, delta: DiffMap) -> bool:
+    """Whether a run of delta lines undoes a change the PR had at `since` and leaves no PR change in its place: it
+    removes or replaces lines the PR had added (or adds lines back where the PR had removed some), and none of its
+    new-side lines is a line the PR diff changes now. A base merge touches no line of the PR's own, and a fix that
+    rewrites a PR line leaves a PR line, so neither counts."""
+    for c in delta.changes:
+        had = at_since.added.get(c.path, set()) | at_since.removed_at.get(c.path, set())
+        now = pr.added.get(c.path, set()) | pr.removed_at.get(c.path, set())
+        if c.old & had and not c.new & now:
+            return True
+    return False
 
 
 def _delta_checked(
@@ -406,12 +439,14 @@ def _delta_checked(
         git(["merge-base", "--is-ancestor", since, head_sha], cwd=clone, env=env)
     except CheckoutError:
         return "", "since is not an ancestor of head (force-push or rebase)", None
-    # every path the PR diff names, a deleted file and a rename's old name too, so the delta diff sees them
-    paths = sorted(parse_new_side(patch).paths)
+    # every path the PR diff names, a deleted file, a rename's old name and a mode-only or binary change too, so the
+    # delta diff sees them. The patch has no `---`/`+++` header for the last two, so its line map cannot name them.
+    paths = sorted(_changed_paths(clone, [f"{base_sha}...{head_sha}"], env) | parse_new_side(patch).paths)
     if not paths:  # an empty pathspec would mean every path
         return "", "the PR diff has no paths to limit the delta to", None
+    pathspec = [f":(literal){p}" for p in paths]
     try:
-        delta = git([*_DIFF_FLAGS, since, head_sha, "--", *(f":(literal){p}" for p in paths)], cwd=clone, env=env)
+        delta = git([*_DIFF_FLAGS, since, head_sha, "--", *pathspec], cwd=clone, env=env)
     except CheckoutError:
         return "", "the delta diff failed", None
     if not delta.strip():  # an empty scope would review nothing: what changed is outside the PR's paths
@@ -427,6 +462,15 @@ def _delta_checked(
     dm = parse_new_side(delta)
     if dm.paths - set(dm.files):
         return "", "a file was deleted or renamed since it", None
+    # A mode or binary change has no line either: a finding that a script no longer runs would be outside the delta.
+    changed = _changed_paths(clone, [since, head_sha, "--", *pathspec], env)
+    if changed - set(dm.files) or _mode_changed(clone, [since, head_sha, "--", *pathspec], env):
+        return "", "a file's mode or binary content changed since it, with no line to anchor on", None
+    # A hunk put back to its base version is like a file put back: in neither patch's lines, yet what it took away
+    # can break a caller, and a finding anchored on the removal would be outside the delta.
+    at_since = parse_new_side(git([*_DIFF_FLAGS, f"{base_sha}...{since}", "--", *pathspec], cwd=clone, env=env))
+    if _reverts(parse_new_side(patch), at_since, dm):
+        return "", "a change the PR made is back to its base version since it", None
     return delta, None, since
 
 

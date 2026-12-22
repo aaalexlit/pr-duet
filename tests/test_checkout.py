@@ -696,6 +696,79 @@ def test_prepare_since_with_a_file_put_back_to_base_falls_back(remote_and_clone,
     remove_worktree(clone, wt)
 
 
+def _repo(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:
+    """A repo with `files` committed on main and a `feature` branch checked out at it; returns (repo, base)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run(["git", "init", "-q", "-b", "main"], repo)
+    for name, text in files.items():
+        (repo / name).write_text(text)
+    run(["git", "add", "."], repo)
+    run(["git", "commit", "-q", "-m", "base"], repo)
+    base = _git_out(["git", "rev-parse", "HEAD"], repo)
+    run(["git", "checkout", "-q", "-b", "feature"], repo)
+    return repo, base
+
+
+def test_prepare_since_with_a_mode_only_change_since_it_falls_back(tmp_path: Path):
+    # the PR diff shows job.sh with mode headers only, no `---`/`+++`: its line map does not name it, and a delta
+    # limited to it would leave out that the script no longer runs
+    repo, base = _repo(tmp_path, {"job.sh": "echo hi\n", "app.py": "a = 1\n"})
+    run(["git", "checkout", "-q", "main"], repo)
+    run(["git", "update-index", "--chmod=+x", "job.sh"], repo)
+    run(["git", "commit", "-q", "-m", "exec"], repo)
+    base = _git_out(["git", "rev-parse", "HEAD"], repo)
+    run(["git", "checkout", "-q", "-B", "feature", base], repo)
+    since = _commit_on(repo, "", {"app.py": "a = 2\n"}, branch="feature")
+    run(["git", "update-index", "--chmod=-x", "job.sh"], repo)
+    head = _commit_on(repo, "", {"app.py": "a = 3\n"}, branch="feature")
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    assert "old mode 100755" in co.patch
+    _assert_full(co, wt, "mode or binary content changed since it")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_with_a_binary_change_since_it_falls_back(tmp_path: Path):
+    repo, base = _repo(tmp_path, {"app.py": "a = 1\n"})
+    since = _commit_on(repo, "", {"app.py": "a = 2\n"}, branch="feature")
+    (repo / "logo.bin").write_bytes(b"\x00\x01\x02")
+    head = _commit_on(repo, "", {"logo.bin": "\x00\x01\x02\x03", "app.py": "a = 3\n"}, branch="feature")
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    assert "Binary files" in co.patch
+    _assert_full(co, wt, "mode or binary content changed since it")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_with_a_hunk_put_back_to_base_falls_back(tmp_path: Path):
+    # at since the PR added validate(x) inside m.py and a caller that relies on it; the next commit takes only the
+    # validate(x) line out. The PR diff no longer has that hunk, so a finding anchored on the removal, as the brief
+    # says, would be outside the delta lines, and so would one on the caller.
+    base_text = "".join(f"line {i}\n" for i in range(1, 31))
+    repo, base = _repo(tmp_path, {"m.py": base_text})
+    lines = base_text.splitlines(keepends=True)
+    since = _commit_on(repo, "", {"m.py": "".join(lines[:10] + ["validate(x)\n"] + lines[10:] + ["caller()\n"])})
+    head = _commit_on(repo, "", {"m.py": base_text + "caller()\n"})
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    _assert_full(co, wt, "a change the PR made is back to its base version since it")
+    remove_worktree(repo, wt)
+
+
+def test_prepare_since_with_a_pr_line_rewritten_keeps_the_delta(tmp_path: Path):
+    # a fix that rewrites a line the PR added leaves a PR line there: not a revert
+    base_text = "".join(f"line {i}\n" for i in range(1, 31))
+    repo, base = _repo(tmp_path, {"m.py": base_text})
+    lines = base_text.splitlines(keepends=True)
+    since = _commit_on(repo, "", {"m.py": "".join(lines[:10] + ["validate(x)\n"] + lines[10:])})
+    head = _commit_on(repo, "", {"m.py": "".join(lines[:10] + ["validate(x, strict=True)\n"] + lines[10:])})
+    wt = tmp_path / "wt"
+    co = prepare(repo, wt, base, head, None, since=since)
+    assert co.scope == {"mode": "delta", "since": since} and co.delta_lines == {"m.py": {11}}
+    remove_worktree(repo, wt)
+
+
 def test_prepare_since_anchors_a_removal_on_its_neighbours(remote_and_clone, tmp_path: Path):
     bare, clone, base, head = remote_and_clone
     run(["git", "fetch", "-q", "origin", "refs/pull/7/head"], clone)

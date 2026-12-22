@@ -144,3 +144,21 @@ def test_intersect_added_keeps_only_pr_lines():
     delta = DiffMap(files={"a.py": {3, 4}, "c.py": {1}}, added={"a.py": {3, 4}, "c.py": {1}})
     # 4 came in from a base merge (not in the PR diff); c.py is not in the PR diff; b.py is not in the delta
     assert intersect_added(pr, delta) == {"a.py": {3}, "b.py": set()}
+
+
+def test_changes_hold_each_run_in_both_sides_line_numbers():
+    from pr_duet.diff import Change
+
+    patch = (
+        "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n"
+        "@@ -9,5 +9,4 @@\n l9\n l10\n-validate(x)\n l12\n l13\n"
+        "@@ -20,3 +19,4 @@\n l20\n-old\n+new\n+more\n l22\n"
+        "@@ -30,2 +30,3 @@\n l30\n+added\n l31\n"
+    )
+    dm = parse_new_side(patch)
+    assert dm.changes == [
+        Change("m.py", frozenset({11}), frozenset({10, 11})),
+        Change("m.py", frozenset({21}), frozenset({20, 21})),
+        Change("m.py", frozenset({30, 31}), frozenset({31})),
+    ]
+    assert dm.removed_at == {"m.py": {10, 11}}

@@ -146,7 +146,7 @@ The second check runs under a post lock shared by every run of the user on that 
 
 ## Diff line anchoring
 
-GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_side(patch)` reads the same patch the reviewers got and builds a `DiffMap`: for each file, `files` holds every new-side line in a hunk (context and added), and `added` holds the added lines alone. It skips deleted files and binaries, takes a rename's new path, decodes C-quoted paths, and splits lines on `\n` only, as git and GitHub count them.
+GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_side(patch)` reads the same patch the reviewers got and builds a `DiffMap`: for each file, `files` holds every new-side line in a hunk (context and added), and `added` holds the added lines alone. It also records each run of changed lines as a `diff.Change` with both sides' line numbers, which `checkout._reverts` compares across patches. It skips deleted files and binaries, takes a rename's new path, decodes C-quoted paths, and splits lines on `\n` only, as git and GitHub count them.
 
 `diff.anchor(dm, file, line_start, line_end)` places one finding:
 

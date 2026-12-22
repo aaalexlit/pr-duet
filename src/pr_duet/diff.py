@@ -5,7 +5,18 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,\d+)? @@")
+
+
+@dataclass(frozen=True)
+class Change:
+    """One run of removed and added lines in a patch, in both sides' line numbers."""
+
+    path: str
+    # the old-side lines it removes; for a pure addition, the old-side lines on either side of where it goes
+    old: frozenset[int]
+    # the new-side lines it adds; for a pure removal, the new-side lines on either side of it (`removed_at`)
+    new: frozenset[int]
 
 
 @dataclass
@@ -16,6 +27,8 @@ class DiffMap:
     removed_at: dict[str, set[int]] = field(default_factory=dict)
     # every path the patch names: new and old sides, so a deleted file and a rename's old name too
     paths: set[str] = field(default_factory=set)
+    # every run of changed lines, in patch order
+    changes: list[Change] = field(default_factory=list)
 
 
 def intersect_added(pr: DiffMap, delta: DiffMap) -> dict[str, set[int]]:
@@ -75,17 +88,25 @@ def parse_new_side(patch: str) -> DiffMap:
     dm = DiffMap()
     current: str | None = None
     new_line = 0
+    old_line = 0
     in_hunk = False
-    removing = False  # a run of removed lines that no added line has followed yet: a pure removal so far
     headers = True  # before this file's first hunk: a `--- ` line is the old-side header, not a removed `-- ` line
+    run_old: set[int] = set()  # the run of changed lines so far: the old-side lines it removes
+    run_new: set[int] = set()  # and the new-side lines it adds
 
     def border(after: bool) -> None:
-        """A pure removal ended: mark the new-side line before it, and the one after it when there is one."""
-        nonlocal removing
-        if removing and current is not None:
-            near = {new_line - 1, new_line} if after else {new_line - 1}
-            dm.removed_at.setdefault(current, set()).update(n for n in near if n >= 1)
-        removing = False
+        """A run of changed lines ended: record it. A pure removal also marks the new-side line before it, and the
+        one after it when there is one; a pure addition gets the old-side lines around it the same way."""
+        nonlocal run_old, run_new
+        if (run_old or run_new) and current is not None:
+            old, new = set(run_old), set(run_new)
+            if not new:
+                new = {n for n in ({new_line - 1, new_line} if after else {new_line - 1}) if n >= 1}
+                dm.removed_at.setdefault(current, set()).update(new)
+            elif not old:
+                old = {n for n in ({old_line - 1, old_line} if after else {old_line - 1}) if n >= 1}
+            dm.changes.append(Change(current, frozenset(old), frozenset(new)))
+        run_old, run_new = set(), set()
 
     # git and GitHub count lines by "\n" only; str.splitlines would also break on \x0c, \x0b, \x1c-\x1e, \x85
     # and   inside a source line and shift every later line number. A bare \r stays inside its line.
@@ -132,7 +153,9 @@ def parse_new_side(patch: str) -> DiffMap:
         m = _HUNK.match(raw)
         if m:
             border(False)
-            new_line = int(m.group(1))
+            # an empty old side (`-k,0`) starts after old line k; any other starts at it
+            old_line = int(m.group(1)) + (1 if m.group(2) == "0" else 0)
+            new_line = int(m.group(3))
             in_hunk, headers = current is not None, False
             continue
         if not in_hunk or current is None:
@@ -140,16 +163,19 @@ def parse_new_side(patch: str) -> DiffMap:
         if raw.startswith("\\"):
             continue
         if raw.startswith("+"):
-            removing = False  # removed lines followed by added ones: a replacement, anchored on the added lines
+            # removed lines followed by added ones: a replacement, anchored on the added lines
+            run_new.add(new_line)
             dm.files[current].add(new_line)
             dm.added[current].add(new_line)
             new_line += 1
         elif raw.startswith("-"):
-            removing = True
+            run_old.add(old_line)
+            old_line += 1
         else:  # context line (starts with a space, or is empty on a trailing blank)
             border(True)
             dm.files[current].add(new_line)
             new_line += 1
+            old_line += 1
     border(False)
     return dm
 
