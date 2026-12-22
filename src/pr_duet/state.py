@@ -40,6 +40,8 @@ class FindingState:
     merged_into: str = ""
     # a declined prior this P1 sits near with `repeats` null: the judge is asked whether it is that same defect
     near_declined: str = ""
+    # the other priors the findings merged into this one repeat: the same defect, so they settle with it
+    repeats_also: list[str] = field(default_factory=list)
 
     @property
     def judge(self) -> str:
@@ -52,6 +54,11 @@ class FindingState:
     @property
     def pre_existing(self) -> bool:
         return self.finding.origin == "pre-existing"
+
+    @property
+    def repeated(self) -> set[str]:
+        """Every prior this finding repeats: its own `repeats` and those of the findings merged into it."""
+        return {pid for pid in (self.finding.repeats, *self.repeats_also) if pid}
 
 
 @dataclass
@@ -112,14 +119,14 @@ class ReviewState:
         replaces nothing: the reviewers did not settle it, so the earlier confirmed blocker stands. A withdrawn
         repeat settles the prior when the other reviewer said `fixed`: the one that called it open conceded."""
         posted = self.posted()
-        repeated = {fs.finding.repeats for fs in posted if fs.finding.repeats and fs.status == "agreed"}
-        disputed = {fs.finding.repeats for fs in posted if fs.finding.repeats and fs.status == "disputed"}
+        repeated = {pid for fs in posted if fs.status == "agreed" for pid in fs.repeated}
+        disputed = {pid for fs in posted if fs.status == "disputed" for pid in fs.repeated}
         conceded = {
-            fs.finding.repeats
+            pid
             for fs in self.findings.values()
             if fs.status == "withdrawn"
-            and fs.finding.repeats
-            and self.said.get(fs.finding.repeats, {}).get(fs.judge) == "fixed"
+            for pid in fs.repeated
+            if self.said.get(pid, {}).get(fs.judge) == "fixed"
         } - disputed
         return [
             p
@@ -305,10 +312,13 @@ class ReviewState:
             fs.status, fs.awaiting, fs.merged_into = "merged", "none", v.duplicate_of or ""
             survivor = self.findings[fs.merged_into]
             survivor.found_by_both = True
-            if fs.finding.repeats and not survivor.finding.repeats:
-                # the same defect: the link to the earlier finding it repeats must not go with the merged one
-                survivor.finding.repeats = fs.finding.repeats
-                self.log.append(f"round {round_no}: {survivor.finding.id} repeats {fs.finding.repeats}, from {v.id}")
+            # the same defect: the links to the earlier findings it repeats must not go with the merged one
+            for pid in sorted(fs.repeated - survivor.repeated):
+                if survivor.finding.repeats is None:
+                    survivor.finding.repeats = pid
+                else:
+                    survivor.repeats_also.append(pid)
+                self.log.append(f"round {round_no}: {survivor.finding.id} repeats {pid}, from {v.id}")
             if survivor.status in ("withdrawn", "merged", "disputed"):
                 self.log.append(
                     f"round {round_no}: {v.id} merged into {survivor.finding.id}, which is {survivor.status}"

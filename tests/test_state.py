@@ -646,3 +646,17 @@ def test_a_merged_repeat_does_not_overwrite_the_survivors_link():
     st.end_round(1)
     st.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")]), 2)
     assert st.findings["X1"].finding.repeats == "G1"
+    assert st.findings["X1"].repeats_also == ["G2"] and st.findings["X1"].repeated == {"G1", "G2"}
+
+
+def test_a_merged_repeat_agreed_down_to_p2_settles_every_prior_it_repeats():
+    # both reviewers repeat a P1 blocker, each under another prior id, and agree the defect is a P2: neither prior
+    # stays carried
+    st = settled(blocker("G1"), blocker("G2"))
+    st.add_findings("claude", [finding("C1", repeats="G2")], 1)
+    st.add_findings("codex", [finding("X1", repeats="G1", severity="non-blocking")], 1)
+    st.end_round(1)
+    st.apply_cross("codex", cross([verdict("C1", "duplicate_of", duplicate_of="X1")]), 2)
+    st.apply_cross("claude", cross([verdict("X1", "confirm")]), 2)
+    assert st.findings["X1"].status == "agreed" and st.findings["X1"].level == "P2"
+    assert st.carried() == []
