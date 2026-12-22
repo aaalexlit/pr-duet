@@ -695,8 +695,29 @@ def test_a_finding_merged_into_a_p0_repeat_of_a_declined_prior_posts_the_p0_once
 
 
 @pytest.mark.parametrize("claude_first", [True, False])
+@pytest.mark.parametrize("closed_by", ["downgrade", "refute"])
+def test_a_p0_repeat_survives_the_loss_of_the_p0_repeat_it_was_called_a_duplicate_of(closed_by, claude_first):
+    st = with_priors(prior("G1"))
+    st.settle_priors({"claude": [ps("G1", "declined")]})
+    st.add_findings("claude", [finding("C1", axis="security", repeats="G1")], 1)
+    st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
+    st.end_round(1)
+    closing = {"severity": "non-blocking"} if closed_by == "downgrade" else {}
+    docs = [
+        ("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")])),
+        ("codex", cross([verdict("C1", closed_by, **closing)])),
+    ]
+    for side, doc in docs if claude_first else reversed(docs):
+        st.apply_cross(side, doc, 2)
+    answer = "accept_downgrade" if closed_by == "downgrade" else "withdraw"
+    st.apply_cross("claude", cross(side_responses=[response("C1", answer)]), 3)
+    assert st.findings["C1"].status == ("agreed" if closed_by == "downgrade" else "withdrawn")
+    assert [(fs.finding.id, fs.level, fs.status) for fs in st.posted()] == [("X1", "P0", "agreed")]
+
+
+@pytest.mark.parametrize("claude_first", [True, False])
 @pytest.mark.parametrize("reciprocal", [True, False])
-def test_two_p0_repeats_of_one_declined_prior_are_posted_once(claude_first, reciprocal):
+def test_two_p0_repeats_of_one_declined_prior_are_both_posted(claude_first, reciprocal):
     st = with_priors(prior("G1"))
     st.settle_priors({"claude": [ps("G1", "declined")]})
     st.add_findings("claude", [finding("C1", axis="security", repeats="G1")], 1)
@@ -706,16 +727,7 @@ def test_two_p0_repeats_of_one_declined_prior_are_posted_once(claude_first, reci
     docs = [("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")])), ("codex", cross([back]))]
     for side, doc in docs if claude_first else reversed(docs):
         st.apply_cross(side, doc, 2)
-    [fs] = st.posted()
-    assert (fs.level, fs.status, fs.repeated, fs.found_by_both) == ("P0", "agreed", {"G1"}, True)
-
-
-@pytest.mark.parametrize("status", ["pending", "withdrawn", "disputed"])
-def test_a_p0_repeat_is_not_merged_into_a_contested_or_closed_one(status):
-    st = with_priors(prior("G1"))
-    st.settle_priors({"claude": [ps("G1", "declined")]})
-    st.add_findings("claude", [finding("C1", axis="security", repeats="G1")], 1)
-    st.add_findings("codex", [finding("X1", axis="security", repeats="G1")], 1)
-    st.findings["C1"].status = status
-    st.apply_cross("claude", cross([verdict("X1", "duplicate_of", duplicate_of="C1")]), 3)
-    assert [fs.finding.id for fs in st.posted()] == ["X1"]
+    assert sorted((fs.finding.id, fs.level, fs.status) for fs in st.posted()) == [
+        ("C1", "P0", "agreed"),
+        ("X1", "P0", "agreed"),
+    ]

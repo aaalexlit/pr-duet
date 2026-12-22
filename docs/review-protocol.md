@@ -159,7 +159,7 @@ A response is one of:
 - A downgrade left with nothing to change is recorded as `confirm`.
 - A `duplicate_of` on a held finding, or naming an unknown id, is recorded as `confirm`.
 - A `duplicate_of` that names a finding already merged is retargeted to that finding's survivor. When the chain leads back to the judged finding (each side called the other's the duplicate), it is recorded as `confirm` with `found_by_both` set, so one agreed finding remains.
-- A `duplicate_of` on a finding that repeats a declined prior is recorded as `confirm` with `found_by_both` set: only a P0 may repeat a declined prior, and it must reach the author as a P0 with its link. The exception is a survivor that is itself an open or agreed P0 repeating the same prior: the merge then loses neither, so it goes ahead and one P0 is posted. Otherwise the finding it was called a duplicate of keeps its own lifecycle, so both may be posted. The other direction merges as usual.
+- A `duplicate_of` on a finding that repeats a declined prior is recorded as `confirm` with `found_by_both` set: only a P0 may repeat a declined prior, and it must reach the author as a P0 with its link. The finding it was called a duplicate of keeps its own lifecycle, so both may be posted. The other direction merges as usual. This holds even when that finding is a P0 repeating the same declined prior, so one review can post a declined P0 twice. That is accepted: the other finding may still be refuted, downgraded or disputed, and a P0 merged into it would be lost.
 - An `accept_downgrade` against a refute is recorded as `withdraw`.
 
 Each rewrite adds a line to `ReviewState.log`, which `run.json` keeps.
@@ -188,7 +188,7 @@ stateDiagram-v2
 `agreed`, `merged`, `withdrawn` and `disputed` are terminal (`state.TERMINAL`). Rules the state machine applies:
 
 - An agreed finding records `agreed_by` (always the judge, whether it confirmed or the owner accepted its downgrade) and `agreed_round`. An accepted downgrade rewrites the finding's `severity` and `origin`; `original_severity` and `original_origin` keep what the owner reported.
-- A merge closes the duplicate, sets `merged_into`, and marks the survivor `found_by_both`. When the duplicate has `repeats` and the survivor has none, the survivor takes it: it is the same defect, so it repeats the same prior. A declined prior is never passed on this way (see the verdict rules above). The survivor keeps its own lifecycle. If it ends `withdrawn` or `disputed`, the merged duplicate stays closed.
+- A merge closes the duplicate, sets `merged_into`, and marks the survivor `found_by_both`. When the duplicate has `repeats` and the survivor has none, the survivor takes it: it is the same defect, so it repeats the same prior. That prior is never a declined one (see the verdict rules above). The survivor keeps its own lifecycle. If it ends `withdrawn` or `disputed`, the merged duplicate stays closed.
 - A hold returns the finding to `open` for the same judge, with the rebuttal attached in the next cross brief.
 - At the cap, `end_round` turns every `open` or `pending` finding into `disputed`. A disputed finding keeps its last verdict and last response.
 
