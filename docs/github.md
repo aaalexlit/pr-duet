@@ -99,7 +99,7 @@ When any comment is left out, withheld or cut, the brief tells the reviewers tha
 
 `run.json` records `pr_comments`: `fetched`, `kept`, `no_write_access`, `unchecked`, `write_check` (`permission` or `author_association`), `threads` (`read`, `error`, or `none` when there was no inline comment) and `priors_unread`.
 
-`priors_unread` is true when the comments could not be fetched at all, or when a comment marked as pr-duet's has an author whose write check failed: either way an earlier pr-duet finding may be missing from the priors, so an open blocker would neither be carried nor kept outside a delta. The run then ignores `--since` and reviews the whole diff (`scope` reason `earlier pr-duet findings could not be read`), sets `ReviewState.priors_unread`, the review says `Not checked: pr-duet's earlier findings on this PR could not be read, ...` ([rendering.md](rendering.md)), and `run.suggest_event` does not suggest `approve`.
+`priors_unread` is true when the comments could not be fetched at all, or when a comment marked as pr-duet's has an author whose write check failed: either way an earlier pr-duet finding may be missing from the priors, so an open blocker would not be carried. The run then sets `ReviewState.priors_unread`, the review says `Not checked: pr-duet's earlier findings on this PR could not be read, ...` ([rendering.md](rendering.md)), and `run.suggest_event` does not suggest `approve`.
 
 ## Review event and the gate
 
@@ -146,13 +146,13 @@ The second check runs under a post lock shared by every run of the user on that 
 
 ## Diff line anchoring
 
-GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_side(patch)` reads the same patch the reviewers got and builds a `DiffMap`: for each file, `files` holds every new-side line in a hunk (context and added), and `added` holds the added lines alone. It also records each run of changed lines as a `diff.Change` with both sides' line numbers, which `checkout._reverts` compares across patches. It skips deleted files and binaries, takes a rename's new path, decodes C-quoted paths, and splits lines on `\n` only, as git and GitHub count them.
+GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_side(patch)` reads the same patch the reviewers got and builds a `DiffMap`: for each file, `files` holds every new-side line in a hunk (context and added), and `added` holds the added lines alone. It skips deleted files and binaries, takes a rename's new path, decodes C-quoted paths, and splits lines on `\n` only, as git and GitHub count them.
 
 `diff.anchor(dm, file, line_start, line_end)` places one finding:
 
 - Every line of the range is on the new side: the comment goes on `line_end`, with `start_line` set for a multi-line range.
 - The file is in the diff but the range is not: the comment goes on the added line nearest to `line_start` (or the nearest context line when the file has no added lines). It carries a note that the finding was reported outside the diff.
-- The file has no new-side lines in the diff: `None`. The finding goes into the body under `### Findings outside the diff`, where a hidden line makes it a prior on the next run ([review-protocol.md](review-protocol.md#earlier-pr-duet-findings)).
+- The file has no new-side lines in the diff: `None`. The finding goes into the body under `### Findings outside the diff`. It is not a prior on the next run ([review-protocol.md](review-protocol.md#known-limits)).
 
 `render.render_review` anchors introduced findings only. Pre-existing findings never get an inline comment. Every comment is on side `RIGHT`.
 
@@ -173,7 +173,7 @@ GitHub accepts inline comments only on lines its diff shows. `diff.parse_new_sid
 
 `start_line` and `start_side` appear only for a multi-line comment. The run prints the review's `html_url` and records `event`, `style`, `url` and the comment count under `post` in `run.json`.
 
-If GitHub rejects the inline comments with HTTP 422, `run._post_with_fallback` posts once more with the comments folded into the body (`render.fold_comments`) and no inline comments, rather than lose the run. A hidden line before each folded comment lets the next run take it as a prior ([review-protocol.md](review-protocol.md#earlier-pr-duet-findings)). Only a 422 does this. The status comes from what `gh` printed (`GhError.status`), never from the error message, which holds the command line: `pulls/1422/reviews` contains `422`.
+If GitHub rejects the inline comments with HTTP 422, `run._post_with_fallback` posts once more with the comments folded into the body (`render.fold_comments`) and no inline comments, rather than lose the run. A folded comment is not a prior on the next run ([review-protocol.md](review-protocol.md#known-limits)). Only a 422 does this. The status comes from what `gh` printed (`GhError.status`), never from the error message, which holds the command line: `pulls/1422/reviews` contains `422`.
 
 Before anything is printed or posted, the rendered review is scanned for secrets. See [rendering.md](rendering.md) and [guards.md](guards.md).
 

@@ -72,6 +72,7 @@ All modules live under `src/pr_duet/`.
 | `prompts/` | `round1.md`, `cross.md`, `correction.md`: `string.Template` texts the briefs fill in. |
 | `protocol.py` | The `pr-duet.findings.v2` and `pr-duet.cross.v2` schemas, their dataclasses and strict parsing. See [review-protocol.md](review-protocol.md). |
 | `state.py` | `ReviewState`: the deterministic finding lifecycle and stop condition. |
+| `priors.py` | pr-duet's own earlier inline comments as priors: building them with their thread replies, reading a comment's level and claim, and what `run.json` keeps of each. See [review-protocol.md](review-protocol.md#earlier-pr-duet-findings). |
 | `render.py` | Deterministic review body and inline comments in the `facts` and `full` styles; folding comments into the body. See [rendering.md](rendering.md). |
 | `diff.py` | New-side line map of the unified diff, and anchoring of findings onto it. |
 | `scans.py` | Secret scan (diff and rendered review) and mutating-command scan of reviewer transcripts. See [guards.md](guards.md). |
@@ -116,7 +117,7 @@ The worktree is a fresh private directory from `tempfile.mkdtemp(prefix="pr-duet
 - Strips the PR's agent config; see [guards.md](guards.md).
 - Copies the `[repos."<owner>/<repo>"].link` paths from `trusted_clone` (skipped when the network is off); see [guards.md](guards.md).
 - Writes `.pr-duet/diff.patch` (base...head, with a pinned diff format so line numbers match GitHub's) and `.pr-duet/commits.txt`.
-- With `--since <sha>`, also writes `.pr-duet/delta.patch` and computes the delta lines; see [Delta review](review-protocol.md#delta-review). Without a usable `since` the review is a full one.
+- With `--since <sha>`, also writes `.pr-duet/delta.patch` and `.pr-duet/delta-commits.txt` for the brief's focus section; see [Since an earlier head](review-protocol.md#since-an-earlier-head). Without a usable `since` there is no section; the review is the same full review.
 
 Every git call through `checkout.git` runs with `core.hooksPath=/dev/null`; see [guards.md](guards.md).
 
@@ -135,7 +136,7 @@ The artifacts root is `--out-dir`, else `$XDG_CACHE_HOME/pr-duet`, else `~/.cach
 | `.lock` | The run lock, holding the pid of the run. |
 | `gh-*/` | The reviewers' private gh config dir with the run's token. Removed when the run ends. |
 
-`run.json` records `status` (`running`, `printed`, `skipped`, `posted`, or `aborted: <reason>`), `started`, `target`, `pr`, the effective `config`, `directions`, `pr_comments` (counts and the write check used), `checkout` (clone, worktree, removed paths, warnings), `scope` (`delta` with the `since` sha, or `full` with the reason), `refusals`, per-round per-side `rounds` (brief and raw paths, the parsed doc, seconds, commands, tools, session id, refused calls, model), `state` (each finding carries `held_back`: true when it settled agreed or disputed but `ReviewState.posted()` leaves it out, as a repeat of a declined prior that is not an agreed P0), `review`, `styles`, `log` and `post` (event, style, URL, comment count). `run._Run.save` rewrites it after the PR comments are read, after checkout, after each round, after rendering, at the final status and on any abort, so a crashed run can be inspected. `pr-duet show` prints the latest run's `review.md` and finding table.
+`run.json` records `status` (`running`, `printed`, `skipped`, `posted`, or `aborted: <reason>`), `started`, `target`, `pr`, the effective `config`, `directions`, `pr_comments` (counts and the write check used), `checkout` (clone, worktree, removed paths, warnings), `scope` (`{"mode": "delta", "since": <sha>}` when the brief has the focus section, else `{"mode": "full", "since": null}`), `refusals`, per-round per-side `rounds` (brief and raw paths, the parsed doc, seconds, commands, tools, session id, refused calls, model), `state` (each finding carries `held_back`: true when it settled agreed or disputed but `ReviewState.posted()` leaves it out, as a repeat of a declined prior that is not an agreed P0), `priors` (each earlier pr-duet inline finding: `id`, `path`, `line`, `level`, `confirmed`, `claim`, `url`, `status`, `reply_excerpt` and `carried`), `review`, `styles`, `blocking_only` and `followups` (each style's blocking-only variant and the follow-ups it leaves out, for `post --blocking-only` and `post --followups`), `log` and `post` (event, style, URL, comment count). `run._Run.save` rewrites it after the PR comments are read, after checkout, after each round, after rendering, at the final status and on any abort, so a crashed run can be inspected. `pr-duet show` prints the latest run's `review.md` and finding table.
 
 Two locks guard a head:
 
